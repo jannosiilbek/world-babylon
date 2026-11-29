@@ -98,6 +98,25 @@ export class BodyRagdoll {
     this.restTime = 0;
   }
 
+  /**
+   * Muscle tone: motors pull the body towards the pose the animation currently shows
+   * (read before `drive()` overwrites the bones). 0 = limp, 1 = full strength.
+   */
+  powered(strength: number): void {
+    const r = this.ragdoll;
+    if (!r || strength <= 0) {
+      r?.drive([], 0);
+      return;
+    }
+    const targets = this.driven.map((d) => {
+      refresh(d.node);
+      const rot = d.node.absoluteRotationQuaternion.multiply(Quaternion.Inverse(d.rotOffset));
+      const pos = d.node.getAbsolutePosition().subtract(d.posOffset.applyRotationQuaternion(rot));
+      return { pos, rot };
+    });
+    r.drive(targets, strength);
+  }
+
   /** Pose the bones from the simulation. Call after the animation has posed the skeleton. */
   drive(): void {
     const r = this.ragdoll;

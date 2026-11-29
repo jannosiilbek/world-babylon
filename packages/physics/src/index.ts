@@ -74,6 +74,11 @@ export interface Ragdoll {
   impulse(i: number, impulse: Vector3): void;
   /** Largest linear speed of any part, to tell when the body has come to rest. */
   maxSpeed(): number;
+  /**
+   * Powered ragdoll: joint motors pull every part towards `targets` (world transforms of each
+   * part, e.g. from the animation). `strength` 0 = limp, 1 = full muscle tone.
+   */
+  drive(targets: { pos: Vector3; rot: Quaternion }[], strength: number): void;
   dispose(): void;
 }
 
@@ -280,6 +285,8 @@ export class PhysicsWorld {
         h.mLimitsMin = p.joint.min;
         h.mLimitsMax = p.joint.max;
         h.mMaxFrictionTorque = 2;
+        h.mMotorSettings.mSpringSettings.mFrequency = 8;
+        h.mMotorSettings.mSpringSettings.mDamping = 1;
         part.mToParent = h;
       } else {
         const c = new J.SwingTwistConstraintSettings();
@@ -297,6 +304,10 @@ export class PhysicsWorld {
         c.mTwistMinAngle = -p.joint.twist;
         c.mTwistMaxAngle = p.joint.twist;
         c.mMaxFrictionTorque = 3;
+        for (const m of [c.mSwingMotorSettings, c.mTwistMotorSettings]) {
+          m.mSpringSettings.mFrequency = 8;
+          m.mSpringSettings.mDamping = 1;
+        }
         part.mToParent = c;
       }
     });
@@ -309,6 +320,21 @@ export class PhysicsWorld {
     const ids = Array.from({ length: parts.length }, (_, i) => ragdoll.GetBodyID(i));
     const bi = this.bodyInterface;
     const r = this.tmpR, q = this.tmpQ;
+    // constraint c joins part c+1 to its parent (parts are ordered parents first, root has none)
+    const motors = parts.slice(1).map((p, c) => {
+      const con = ragdoll.GetConstraint(c);
+      const torque = p.mass * 25; // N*m at full strength
+      if (p.joint?.kind === 'hinge') {
+        const h = J.castObject(con, J.HingeConstraint);
+        return { torque, settings: [h.GetMotorSettings()] };
+      }
+      const st = J.castObject(con, J.SwingTwistConstraint);
+      return { torque, settings: [st.GetSwingMotorSettings(), st.GetTwistMotorSettings()] };
+    });
+    const pose = new J.SkeletonPose();
+    pose.SetSkeleton(skeleton);
+    pose.SetRootOffset(new J.RVec3(0, 0, 0));
+    const tq = new Quaternion();
     return {
       count: parts.length,
       transform: (i, outPos, outRot) => {
@@ -319,6 +345,35 @@ export class PhysicsWorld {
       setVelocity: (v) => ragdoll.SetLinearVelocity(new J.Vec3(v.x, v.y, v.z)),
       impulse: (i, imp) => bi.AddImpulse(ids[i]!, new J.Vec3(imp.x, imp.y, imp.z)),
       maxSpeed: () => Math.max(...ids.map((id) => bi.GetLinearVelocity(id).Length())),
+      drive: (targets, strength) => {
+        if (!targets.length) {
+          motors.forEach((m) => m.settings.forEach((ms) => ((ms.mMaxTorqueLimit = 0), (ms.mMinTorqueLimit = 0))));
+          return;
+        }
+        motors.forEach((m) => {
+          const t = m.torque * Math.max(0, strength);
+          for (const ms of m.settings) {
+            ms.mMaxTorqueLimit = t;
+            ms.mMinTorqueLimit = -t;
+          }
+        });
+        // joint states are local to the parent part
+        parts.forEach((p, i) => {
+          const tg = targets[i]!;
+          const js = pose.GetJoint(i);
+          let lp = tg.pos, lq = tg.rot;
+          if (p.parent >= 0) {
+            const par = targets[p.parent]!;
+            Quaternion.InverseToRef(par.rot, tq);
+            lp = tg.pos.subtract(par.pos).applyRotationQuaternion(tq);
+            lq = tq.multiply(tg.rot);
+          }
+          js.mTranslation.Set(lp.x, lp.y, lp.z);
+          js.mRotation.Set(lq.x, lq.y, lq.z, lq.w);
+        });
+        pose.CalculateJointMatrices();
+        ragdoll.DriveToPoseUsingMotors(pose);
+      },
       dispose: () => {
         ragdoll.RemoveFromPhysicsSystem();
         J.destroy(ragdoll);

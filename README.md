@@ -18,7 +18,7 @@ Controls: click a person to take control · WASD move · Shift run · Space jump
 | Project | What it holds |
 |---|---|
 | `packages/physics` | Jolt init, fixed-step world, bodies synced to Babylon nodes, `CharacterVirtual` characters, raycasts |
-| `packages/humans` | `Human` (implements `HumanControl`): mocap clips with root motion driving the Jolt capsule (starts, stops, turns, speed-matched walk/run), foot IK, look-at, lean, faces, Jolt ragdoll falls and getting up; `KeyboardController`, `WanderBrain` AI |
+| `packages/humans` | `Human` (implements `HumanControl`): motion matching over a mocap database (after [orangeduck/Motion-Matching](https://github.com/orangeduck/Motion-Matching), MIT) driving a Jolt capsule through critically damped springs; foot IK, look-at, lean, faces; powered Jolt ragdoll falls (motors reach for a bracing pose) and getting up; `KeyboardController`, `WanderBrain` AI |
 | `packages/items` | World item registry: `registerItem({ type, create })` and `spawnItems(ctx, placements)` |
 | `apps/world` | Scene, camera, picking, HUD, social gaze, knock-overs; lighting in `src/render/environment.ts`; layout and people in `src/config/scene.ts` |
 | `tools/rocketbox` | Blender script that turns Rocketbox FBX into the GLBs in `apps/world/public/models` |
