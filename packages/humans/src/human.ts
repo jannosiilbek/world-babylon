@@ -35,8 +35,10 @@ export type HumanState = 'idle' | 'walk' | 'run' | 'air' | 'gesture';
 
 export interface HumanTemplate {
   avatar: AssetContainer;
-  /** Mocap clips by name, each on its own source skeleton. */
+  /** Mocap clips by name, each on its own source skeleton, made in-place. */
   clips: Record<string, AnimationGroup>;
+  /** Ground speed each clip was captured at (m/s), from its extracted root motion. */
+  speeds: Record<string, number>;
 }
 
 /** Clip names the human knows how to use; the template should provide all of them. */
@@ -45,9 +47,6 @@ export const CLIP_NAMES = ['idle', 'walk', 'run', 'wave'] as const;
 /** Bones whose translation comes from the clip; others keep the avatar's own proportions. */
 const TRANSLATED_BONES = new Set(['Bip01', 'Bip01 Pelvis']);
 
-/** Nominal speeds the mocap clips were recorded at (m/s); playback is scaled to match. */
-const WALK_SPEED = 1.45;
-const RUN_SPEED = 3.6;
 const TURN_RATE = 8; // rad/s
 const BLEND_RATE = 6; // weight/s
 
@@ -58,7 +57,34 @@ export async function loadHumanTemplate(scene: Scene, avatarUrl: string, clipsUr
     ...CLIP_NAMES.map((n) => LoadAssetContainerAsync(`${clipsUrl}/${n}.glb`, scene)),
   ]);
   const clips = Object.fromEntries(CLIP_NAMES.map((n, i) => [n, clipContainers[i]!.animationGroups[0]!]));
-  return { avatar, clips };
+  const speeds = Object.fromEntries(Object.entries(clips).map(([n, g]) => [n, extractRootMotion(g)]));
+  return { avatar, clips, speeds };
+}
+
+/**
+ * Rocketbox locomotion clips carry their forward travel on the `Bip01` root bone, so a looping
+ * clip would push the body ahead and snap it back every cycle. Remove the linear horizontal drift
+ * (keeping sway and bob) and return the travel speed, which physics then supplies instead.
+ */
+export function extractRootMotion(clip: AnimationGroup): number {
+  const ta = clip.targetedAnimations.find((t) => (t.target as Node).name === 'Bip01' && t.animation.targetProperty === 'position');
+  if (!ta) return 0;
+  const keys = ta.animation.getKeys();
+  const first = keys[0]!.value as Vector3;
+  const last = keys[keys.length - 1]!.value as Vector3;
+  const span = keys[keys.length - 1]!.frame - keys[0]!.frame;
+  if (span <= 0) return 0;
+  const dx = last.x - first.x;
+  const dz = last.z - first.z;
+  for (const k of keys) {
+    const t = (k.frame - keys[0]!.frame) / span;
+    const v = (k.value as Vector3).clone();
+    v.x -= dx * t;
+    v.z -= dz * t;
+    k.value = v;
+  }
+  ta.animation.setKeys(keys);
+  return Math.hypot(dx, dz) / (span / ta.animation.framePerSecond);
 }
 
 /** Rebinds a clip onto one human's bones by name. */
@@ -90,6 +116,8 @@ export class Human implements HumanControl {
   private faceTarget: number | null = null;
   heading = 0;
   state: HumanState = 'idle';
+  private readonly walkSpeed: number;
+  private readonly runSpeed: number;
 
   constructor(
     template: HumanTemplate,
@@ -112,6 +140,8 @@ export class Human implements HumanControl {
       m.isPickable = true;
       m.alwaysSelectAsActiveMesh = true; // skinned bounds don't follow the animation
     }
+    this.walkSpeed = template.speeds['walk'] || 1.2;
+    this.runSpeed = template.speeds['run'] || 3;
     this.anims = Object.fromEntries(
       Object.entries(template.clips).map(([n, clip]) => [n, retarget(this.id, n, clip, bones, scene)]),
     );
@@ -178,7 +208,7 @@ export class Human implements HumanControl {
       } else this.setDir(to, this.running);
     }
 
-    const speed = this.dir ? (this.running ? RUN_SPEED : WALK_SPEED) : 0;
+    const speed = this.dir ? (this.running ? this.runSpeed : this.walkSpeed) : 0;
     this.character.desiredVelocity.set(this.dir ? this.dir.x * speed : 0, 0, this.dir ? this.dir.z * speed : 0);
 
     const want = this.dir ? Math.atan2(this.dir.x, this.dir.z) : this.faceTarget;
@@ -196,7 +226,7 @@ export class Human implements HumanControl {
       ? 'air'
       : this.gestureLeft > 0
         ? 'gesture'
-        : hSpeed > (WALK_SPEED + RUN_SPEED) / 2
+        : hSpeed > (this.walkSpeed + this.runSpeed) / 2
           ? 'run'
           : hSpeed > 0.2
             ? 'walk'
@@ -227,8 +257,8 @@ export class Human implements HumanControl {
       g.weight = next;
     }
     // match stride to ground speed so feet don't skate
-    if (this.anims['walk']) this.anims['walk'].speedRatio = clamp(hSpeed / WALK_SPEED, 0.6, 1.6);
-    if (this.anims['run']) this.anims['run'].speedRatio = clamp(hSpeed / RUN_SPEED, 0.7, 1.4);
+    if (this.anims['walk']) this.anims['walk'].speedRatio = clamp(hSpeed / this.walkSpeed, 0.6, 1.6);
+    if (this.anims['run']) this.anims['run'].speedRatio = clamp(hSpeed / this.runSpeed, 0.7, 1.4);
   }
 
   private setDir(direction: Vector3 | null, run: boolean): void {
