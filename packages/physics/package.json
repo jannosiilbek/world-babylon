@@ -1,0 +1,20 @@
+{
+  "name": "@world/physics",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "import": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./package.json": "./package.json"
+  },
+  "dependencies": {
+    "@babylonjs/core": "9.38.0",
+    "jolt-physics": "1.1.2"
+  }
+}

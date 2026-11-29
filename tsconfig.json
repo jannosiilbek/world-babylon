@@ -2,6 +2,19 @@
   "extends": "./tsconfig.base.json",
   "compileOnSave": false,
   "files": [],
-  "references": [],
+  "references": [
+    {
+      "path": "./apps/world"
+    },
+    {
+      "path": "./packages/physics"
+    },
+    {
+      "path": "./packages/humans"
+    },
+    {
+      "path": "./packages/items"
+    }
+  ],
   "compilerOptions": {}
 }

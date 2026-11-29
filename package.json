@@ -1,20 +1,29 @@
 {
-  "name": "@org/source",
+  "name": "@world/source",
   "version": "0.0.0",
   "license": "MIT",
   "scripts": {},
   "private": true,
-  "dependencies": {},
   "devDependencies": {
     "@nx/js": "24.0.0",
+    "@nx/vite": "24.0.0",
+    "@nx/vitest": "24.0.0",
+    "@nx/web": "24.0.0",
     "@swc-node/register": "1.11.1",
     "@swc/core": "1.15.8",
     "@swc/helpers": "0.5.18",
     "@types/node": "^24.0.0",
+    "@vitest/coverage-v8": "~5.0.1",
+    "jiti": "2.4.2",
+    "jsdom": "^27.1.0",
     "nx": "24.0.0",
     "prettier": "^3.8.1",
+    "swc-loader": "0.1.15",
     "tslib": "^2.3.0",
-    "typescript": "~6.0.3"
+    "typescript": "~6.0.3",
+    "vite": "^8.4.0",
+    "vitest": "^5.1.2"
   },
-  "packageManager": "pnpm@10.28.2"
+  "packageManager": "pnpm@10.28.2",
+  "dependencies": {}
 }
