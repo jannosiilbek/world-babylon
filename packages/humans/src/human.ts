@@ -7,6 +7,7 @@ import type { Character, PhysicsWorld } from '@world/physics';
 import { retarget, sampleRoot, type Clip, type ClipName, type HumanTemplate } from './clips';
 import { Mixer } from './mixer';
 import { FootIK, Lean, LookAt } from './procedural';
+import { Face } from './face';
 
 /**
  * Everything that can drive a human: the keyboard, an AI brain, a script or a remote agent.
@@ -82,6 +83,7 @@ export class Human implements HumanControl {
   /** Called after the pose is final each frame (IK, look-at). */
   readonly postPose: ((dt: number) => void)[] = [];
   readonly footIK: FootIK;
+  readonly expression: Face;
   private readonly look: LookAt;
 
   constructor(
@@ -124,6 +126,7 @@ export class Human implements HumanControl {
     this.root.position.copyFrom(spawn);
     this.root.rotation.y = heading;
 
+    this.expression = new Face(this.meshes, this.bones, () => this.heading);
     const lean = new Lean(this.bones, () => this.character.velocity);
     this.look = new LookAt(this.bones, () => this.heading);
     this.footIK = new FootIK(this.bones, physics, () => this.root, () => this.character.onGround && this.state !== 'air');
@@ -134,6 +137,11 @@ export class Human implements HumanControl {
         this.look.update(dt);
       },
       (dt) => this.footIK.update(dt),
+      (dt) => {
+        const effort = clamp((this.speed - this.walkSpeed) / (this.runSpeed - this.walkSpeed), 0, 1);
+        this.expression.mood = { smile: this.state === 'gesture' ? 1 : this.lookTarget ? 0.25 : 0, effort };
+        this.expression.update(dt);
+      },
     );
   }
 

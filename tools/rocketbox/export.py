@@ -6,7 +6,7 @@
 #       -> apps/world/public/models/anims/<set>/<clip>.glb + meta.json
 #
 # Sources (not committed) are downloaded into tools/rocketbox/src:
-#   src/<Avatar>/<Avatar>.fbx + src/<Avatar>/Textures/*      (Assets/Avatars/Adults/<Avatar>/Export + Textures)
+#   src/<Avatar>/<Avatar>[_facial].fbx + src/<Avatar>/Textures/*   (Assets/Avatars/Adults/<Avatar>/Export + Textures)
 #   src/anims/m_*.fbx and src/anims_f/f_*.fbx                 (Assets/Animations/all_animations_max_motextr_*)
 # Idles and the wave come from the "static" set, walk/run/starts/stops from "xy", turns from "xyz".
 #
@@ -45,14 +45,38 @@ def reset():
     bpy.ops.wm.read_factory_settings(use_empty=True)
 
 
+# facial blendshapes kept from the 176 in the *_facial.fbx (the rest would bloat the file)
+FACE_KEYS = {
+    "AK_09_EyeBlinkLeft": "blinkL", "AK_10_EyeBlinkRight": "blinkR",
+    "AK_19_EyeSquintLeft": "squintL", "AK_20_EyeSquintRight": "squintR",
+    "AK_03_BrowInnerUp": "browUp", "AK_25_JawOpen": "jawOpen",
+    "AK_44_MouthSmileLeft": "smileL", "AK_45_MouthSmileRight": "smileR",
+}
+
+
 def export_avatar(avatar):
     reset()
-    bpy.ops.import_scene.fbx(filepath=os.path.join(SRC, avatar, f"{avatar}.fbx"), **{**OPTS, "use_anim": False})
+    facial = os.path.join(SRC, avatar, f"{avatar}_facial.fbx")
+    plain = os.path.join(SRC, avatar, f"{avatar}.fbx")
+    bpy.ops.import_scene.fbx(filepath=facial if os.path.exists(facial) else plain, **{**OPTS, "use_anim": False})
+    for o in bpy.data.objects:
+        keys = o.data.shape_keys.key_blocks if o.type == "MESH" and o.data.shape_keys else None
+        if not keys:
+            continue
+        o.active_shape_key_index = 0
+        for k in list(keys)[1:]:
+            if k.name in FACE_KEYS:
+                k.name = FACE_KEYS[k.name]
+            else:
+                o.shape_key_remove(k)
     for img in bpy.data.images:  # 4K TGA -> 2K WebP
         if img.size[0] > 2048:
             img.scale(2048, 2048)
     path = os.path.join(OUT, f"{avatar}.glb")
-    bpy.ops.export_scene.gltf(filepath=path, export_animations=False, export_image_format="WEBP", export_image_quality=85, **GLTF)
+    bpy.ops.export_scene.gltf(
+        filepath=path, export_animations=False, export_morph=True, export_morph_normal=False,
+        export_image_format="WEBP", export_image_quality=85, **GLTF,
+    )
     print("WROTE", path, os.path.getsize(path))
 
 
