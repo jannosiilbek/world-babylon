@@ -18,6 +18,8 @@ const BASE = import.meta.env.BASE_URL;
 async function main(): Promise<void> {
   const canvas = document.getElementById('world') as HTMLCanvasElement;
   const engine = new Engine(canvas, true, { stencil: true }, true);
+  // ponytail: Retina at full 2x costs ~30% of the frame on a MacBook Air; 1.5x keeps 60 fps and stays sharp
+  engine.setHardwareScalingLevel(1 / Math.min(window.devicePixelRatio || 1, 1.5));
   const scene = new Scene(engine);
   scene.useRightHandedSystem = true; // matches glTF and Jolt
   const camera = new ArcRotateCamera('cam', -Math.PI / 2, 1.2, 7, new Vector3(0, 1.2, 0), scene);
