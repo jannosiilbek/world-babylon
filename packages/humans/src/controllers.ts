@@ -14,6 +14,11 @@ export class KeyboardController implements Controller {
   private readonly down = (e: KeyboardEvent) => {
     if (e.code === 'Space') this.human.jump();
     else if (e.code === 'KeyE') this.human.gesture('wave');
+    else if (e.code === 'KeyF') {
+      // trip forward
+      const h = this.human.heading;
+      this.human.fall(new Vector3(Math.sin(h) * 60, 0, Math.cos(h) * 60));
+    }
     this.keys.add(e.code);
   };
   private readonly up = (e: KeyboardEvent) => this.keys.delete(e.code);

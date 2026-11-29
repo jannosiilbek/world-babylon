@@ -42,11 +42,48 @@ export interface Character {
   /** Horizontal velocity the character wants this step; vertical is driven by gravity. */
   desiredVelocity: Vector3;
   jump(speed: number): void;
+  /** Take the capsule out of the world (e.g. while a ragdoll stands in for the body). */
+  suspend(): void;
+  /** Put the capsule back with its feet at `feet`. */
+  resume(feet: Vector3): void;
+  dispose(): void;
+}
+
+/** One rigid part of a ragdoll: a capsule from `from` to `to` (world space, metres). */
+export interface RagdollPartDesc {
+  name: string;
+  /** Index of the parent part, -1 for the root. */
+  parent: number;
+  from: Vector3;
+  to: Vector3;
+  radius: number;
+  mass: number;
+  /** Joint to the parent at `from`: a ball joint with cone limits, or a hinge about `axis`. */
+  joint?:
+    | { kind: 'cone'; swing: number; twist: number }
+    | { kind: 'hinge'; axis: Vector3; min: number; max: number };
+}
+
+export interface Ragdoll {
+  readonly count: number;
+  /** World transform of part `i` (the capsule centre, its local +Y along from->to). */
+  transform(i: number, outPos: Vector3, outRot: Quaternion): void;
+  /** Same velocity for every part (carry the body's momentum into the fall). */
+  setVelocity(v: Vector3): void;
+  /** Impulse on one part (N*s). */
+  impulse(i: number, impulse: Vector3): void;
+  /** Largest linear speed of any part, to tell when the body has come to rest. */
+  maxSpeed(): number;
   dispose(): void;
 }
 
 const LAYER_STATIC = 0;
 const LAYER_MOVING = 1;
+/** Ragdoll parts: hit the world and loose objects, but not their own (suspended) capsule. */
+const LAYER_RAGDOLL = 2;
+/** Characters' inner bodies: let crates and ragdolls of others bump them. */
+const LAYER_CHARACTER = 3;
+const NUM_LAYERS = 4;
 const FIXED_DT = 1 / 60;
 export const GRAVITY = -9.81;
 
@@ -67,18 +104,24 @@ export class PhysicsWorld {
   readonly characterVsCharacter: InstanceType<JoltModule['CharacterVsCharacterCollisionSimple']>;
 
   constructor(readonly J: JoltModule) {
-    const pairs = new J.ObjectLayerPairFilterTable(2);
+    const pairs = new J.ObjectLayerPairFilterTable(NUM_LAYERS);
     pairs.EnableCollision(LAYER_STATIC, LAYER_MOVING);
     pairs.EnableCollision(LAYER_MOVING, LAYER_MOVING);
+    pairs.EnableCollision(LAYER_RAGDOLL, LAYER_STATIC);
+    pairs.EnableCollision(LAYER_RAGDOLL, LAYER_MOVING);
+    pairs.EnableCollision(LAYER_RAGDOLL, LAYER_RAGDOLL);
+    pairs.EnableCollision(LAYER_CHARACTER, LAYER_MOVING);
     const bpStatic = new J.BroadPhaseLayer(0);
     const bpMoving = new J.BroadPhaseLayer(1);
-    const bp = new J.BroadPhaseLayerInterfaceTable(2, 2);
+    const bp = new J.BroadPhaseLayerInterfaceTable(NUM_LAYERS, 2);
     bp.MapObjectToBroadPhaseLayer(LAYER_STATIC, bpStatic);
     bp.MapObjectToBroadPhaseLayer(LAYER_MOVING, bpMoving);
+    bp.MapObjectToBroadPhaseLayer(LAYER_RAGDOLL, bpMoving);
+    bp.MapObjectToBroadPhaseLayer(LAYER_CHARACTER, bpMoving);
     const settings = new J.JoltSettings();
     settings.mObjectLayerPairFilter = pairs;
     settings.mBroadPhaseLayerInterface = bp;
-    settings.mObjectVsBroadPhaseLayerFilter = new J.ObjectVsBroadPhaseLayerFilterTable(bp, 2, pairs, 2);
+    settings.mObjectVsBroadPhaseLayerFilter = new J.ObjectVsBroadPhaseLayerFilterTable(bp, 2, pairs, NUM_LAYERS);
     this.jolt = new J.JoltInterface(settings);
     J.destroy(settings);
     this.system.SetGravity(new J.Vec3(0, GRAVITY, 0));
@@ -169,7 +212,7 @@ export class PhysicsWorld {
   step(dt: number): void {
     this.accumulator = Math.min(this.accumulator + dt, 0.25);
     while (this.accumulator >= FIXED_DT) {
-      for (const c of this.characters) c.update(FIXED_DT);
+      for (const c of this.characters) if (!c.suspended) c.update(FIXED_DT);
       this.jolt.Step(FIXED_DT, 1);
       this.accumulator -= FIXED_DT;
       for (const b of this.bodies.values()) {
@@ -187,6 +230,100 @@ export class PhysicsWorld {
       Quaternion.SlerpToRef(b.prevQ, b.curQ, alpha, b.node.rotationQuaternion!);
     }
     for (const c of this.characters) c.interpolate(alpha);
+  }
+
+  private ragdollGroup = 1;
+
+  /**
+   * Build and add a Jolt ragdoll from capsule parts posed in world space. Adjacent parts don't
+   * collide with each other; the whole body collides with the world, loose objects and other ragdolls.
+   */
+  createRagdoll(parts: RagdollPartDesc[]): Ragdoll {
+    const J = this.J;
+    const skeleton = new J.Skeleton();
+    for (const p of parts) skeleton.AddJoint(new J.JPHString(p.name, p.name.length), p.parent);
+    const settings = new J.RagdollSettings();
+    settings.mSkeleton = skeleton;
+    settings.mParts.resize(parts.length);
+    const up = new Vector3(0, 1, 0);
+    parts.forEach((p, i) => {
+      const part = settings.mParts.at(i);
+      const axis = p.to.subtract(p.from);
+      const len = axis.length();
+      const centre = p.from.add(axis.scale(0.5));
+      const q = rotationFromTo(up, axis.normalizeToNew());
+      part.SetShape(this.createShape({ kind: 'capsule', radius: p.radius, height: len + 2 * p.radius }));
+      part.mPosition = new J.RVec3(centre.x, centre.y, centre.z);
+      part.mRotation = new J.Quat(q.x, q.y, q.z, q.w);
+      part.mMotionType = J.EMotionType_Dynamic;
+      part.mObjectLayer = LAYER_RAGDOLL;
+      part.mFriction = 0.8;
+      part.mRestitution = 0;
+      part.mLinearDamping = 0.1;
+      part.mAngularDamping = 0.4;
+      part.mOverrideMassProperties = J.EOverrideMassProperties_CalculateInertia;
+      part.mMassPropertiesOverride.mMass = p.mass;
+      if (p.parent < 0 || !p.joint) return;
+      const at = new J.RVec3(p.from.x, p.from.y, p.from.z);
+      const dir = axis.normalizeToNew();
+      if (p.joint.kind === 'hinge') {
+        const h = new J.HingeConstraintSettings();
+        h.mSpace = J.EConstraintSpace_WorldSpace;
+        h.mPoint1 = at;
+        h.mPoint2 = at;
+        const a = new J.Vec3(p.joint.axis.x, p.joint.axis.y, p.joint.axis.z);
+        const n = Vector3.Cross(p.joint.axis, dir).normalize();
+        h.mHingeAxis1 = a;
+        h.mHingeAxis2 = a;
+        h.mNormalAxis1 = new J.Vec3(n.x, n.y, n.z);
+        h.mNormalAxis2 = new J.Vec3(n.x, n.y, n.z);
+        h.mLimitsMin = p.joint.min;
+        h.mLimitsMax = p.joint.max;
+        h.mMaxFrictionTorque = 2;
+        part.mToParent = h;
+      } else {
+        const c = new J.SwingTwistConstraintSettings();
+        c.mSpace = J.EConstraintSpace_WorldSpace;
+        c.mPosition1 = at;
+        c.mPosition2 = at;
+        const t = new J.Vec3(dir.x, dir.y, dir.z);
+        const pl = Vector3.Cross(dir, Math.abs(dir.y) < 0.9 ? up : new Vector3(1, 0, 0)).normalize();
+        c.mTwistAxis1 = t;
+        c.mTwistAxis2 = t;
+        c.mPlaneAxis1 = new J.Vec3(pl.x, pl.y, pl.z);
+        c.mPlaneAxis2 = new J.Vec3(pl.x, pl.y, pl.z);
+        c.mNormalHalfConeAngle = p.joint.swing;
+        c.mPlaneHalfConeAngle = p.joint.swing;
+        c.mTwistMinAngle = -p.joint.twist;
+        c.mTwistMaxAngle = p.joint.twist;
+        c.mMaxFrictionTorque = 3;
+        part.mToParent = c;
+      }
+    });
+    settings.Stabilize();
+    settings.DisableParentChildCollisions();
+    settings.CalculateBodyIndexToConstraintIndex();
+    settings.CalculateConstraintIndexToBodyIdxPair();
+    const ragdoll = settings.CreateRagdoll(this.ragdollGroup++, 0, this.system);
+    ragdoll.AddToPhysicsSystem(J.EActivation_Activate);
+    const ids = Array.from({ length: parts.length }, (_, i) => ragdoll.GetBodyID(i));
+    const bi = this.bodyInterface;
+    const r = this.tmpR, q = this.tmpQ;
+    return {
+      count: parts.length,
+      transform: (i, outPos, outRot) => {
+        bi.GetPositionAndRotation(ids[i]!, r, q);
+        outPos.set(r.GetX(), r.GetY(), r.GetZ());
+        outRot.set(q.GetX(), q.GetY(), q.GetZ(), q.GetW());
+      },
+      setVelocity: (v) => ragdoll.SetLinearVelocity(new J.Vec3(v.x, v.y, v.z)),
+      impulse: (i, imp) => bi.AddImpulse(ids[i]!, new J.Vec3(imp.x, imp.y, imp.z)),
+      maxSpeed: () => Math.max(...ids.map((id) => bi.GetLinearVelocity(id).Length())),
+      dispose: () => {
+        ragdoll.RemoveFromPhysicsSystem();
+        J.destroy(ragdoll);
+      },
+    };
   }
 
   private rayKit?: ReturnType<PhysicsWorld['makeRayKit']>;
@@ -280,7 +417,7 @@ class CharacterImpl implements Character {
     settings.mSupportingVolume = new J.Plane(J.Vec3.prototype.sAxisY(), -opts.radius);
     // inner body lets dynamic bodies (crates, balls) collide with the character
     settings.mInnerBodyShape = settings.mShape;
-    settings.mInnerBodyLayer = LAYER_MOVING;
+    settings.mInnerBodyLayer = LAYER_CHARACTER;
     const p = opts.position;
     this.cv = new J.CharacterVirtual(settings, new J.RVec3(p.x, p.y + this.halfHeight, p.z), J.Quat.prototype.sIdentity(), world.system);
     J.destroy(settings);
@@ -304,6 +441,30 @@ class CharacterImpl implements Character {
 
   jump(speed: number): void {
     if (this.onGround) this.pendingJump = speed;
+  }
+
+  suspended = false;
+
+  suspend(): void {
+    if (this.suspended) return;
+    this.suspended = true;
+    this.world.characterVsCharacter.Remove(this.cv);
+    const J = this.world.J;
+    this.cv.SetLinearVelocity(new J.Vec3(0, 0, 0));
+    // park the capsule (and its inner body) out of everyone's way
+    this.cv.SetPosition(new J.RVec3(this.curP.x, -500, this.curP.z));
+  }
+
+  resume(feet: Vector3): void {
+    if (!this.suspended) return;
+    this.suspended = false;
+    const J = this.world.J;
+    this.cv.SetPosition(new J.RVec3(feet.x, feet.y + this.halfHeight + 0.02, feet.z));
+    this.cv.SetLinearVelocity(new J.Vec3(0, 0, 0));
+    this.world.characterVsCharacter.Add(this.cv);
+    this.prevP.copyFrom(feet);
+    this.curP.copyFrom(feet);
+    this.position.copyFrom(feet);
   }
 
   update(dt: number): void {
@@ -337,6 +498,7 @@ class CharacterImpl implements Character {
 
   /** Record the state after a fixed step. */
   capture(): void {
+    if (this.suspended) return;
     this.prevP.copyFrom(this.curP);
     const p = this.cv.GetPosition();
     this.curP.set(p.GetX(), p.GetY() - this.halfHeight, p.GetZ());
@@ -354,4 +516,13 @@ class CharacterImpl implements Character {
     this.world.characterVsCharacter.Remove(this.cv);
     this.world.J.destroy(this.cv);
   }
+}
+
+/** Shortest rotation taking unit vector `a` onto unit vector `b`. */
+function rotationFromTo(a: Vector3, b: Vector3): Quaternion {
+  const d = Vector3.Dot(a, b);
+  if (d > 0.999999) return Quaternion.Identity();
+  if (d < -0.999999) return Quaternion.RotationAxis(new Vector3(1, 0, 0), Math.PI);
+  const axis = Vector3.Cross(a, b).normalize();
+  return Quaternion.RotationAxis(axis, Math.acos(d));
 }

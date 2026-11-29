@@ -35,6 +35,7 @@ CLIPS = {
     "turn_left_180": "turn_left_180",
     "turn_right_180": "turn_right_180",
     "wave": "wave_01",
+    "crouch": "crouch_idle",
 }
 SETS = {"male": ("anims", "m_"), "female": ("anims_f", "f_")}
 OPTS = dict(use_anim=True, ignore_leaf_bones=True, automatic_bone_orientation=False, global_scale=1.0)

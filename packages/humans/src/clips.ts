@@ -14,12 +14,12 @@ export const CLIP_NAMES = [
   'walk', 'run',
   'walk_start', 'walk_stop', 'run_start', 'run_stop',
   'turn_left_90', 'turn_right_90', 'turn_left_180', 'turn_right_180',
-  'wave',
+  'wave', 'crouch',
 ] as const;
 export type ClipName = (typeof CLIP_NAMES)[number];
 
 /** Loops keep their in-place sway; one-shots have their whole root travel and turn moved to physics. */
-const LOOPS = new Set<ClipName>(['idle', 'idle_b', 'idle_c', 'look_around', 'walk', 'run', 'wave']);
+const LOOPS = new Set<ClipName>(['idle', 'idle_b', 'idle_c', 'look_around', 'walk', 'run', 'wave', 'crouch']);
 
 /** Root travel the clip was captured with, in the clip's own frame (forward = +Z at t=0). */
 export interface RootMotion {

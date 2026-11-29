@@ -8,6 +8,8 @@ import { retarget, sampleRoot, type Clip, type ClipName, type HumanTemplate } fr
 import { Mixer } from './mixer';
 import { FootIK, Lean, LookAt } from './procedural';
 import { Face } from './face';
+import { BodyRagdoll, PoseSnapshot } from './ragdoll';
+import { refresh } from './procedural';
 
 /**
  * Everything that can drive a human: the keyboard, an AI brain, a script or a remote agent.
@@ -34,9 +36,11 @@ export interface HumanControl {
   face(target: Vector3): void;
   /** Keep the head (and eyes) on a point, or null to look around freely. */
   lookAt(target: Vector3 | null): void;
+  /** Lose balance and fall as a physical body, optionally shoved (impulse in N*s); gets back up on its own. */
+  fall(push?: Vector3): void;
 }
 
-export type HumanState = 'idle' | 'turning' | 'starting' | 'moving' | 'stopping' | 'gesture' | 'air';
+export type HumanState = 'idle' | 'turning' | 'starting' | 'moving' | 'stopping' | 'gesture' | 'air' | 'fallen' | 'gettingUp';
 
 /** Root-motion driven one-shot currently playing. */
 interface RootClip {
@@ -66,6 +70,7 @@ export class Human implements HumanControl {
   speed = 0;
 
   private readonly character: Character;
+  private readonly physicsWorld: PhysicsWorld;
   private readonly mixer: Mixer;
   private wish: { dir: Vector3; run: boolean } | null = null;
   private target: { point: Vector3; run: boolean; braking: boolean; resolve: (ok: boolean) => void } | null = null;
@@ -85,6 +90,10 @@ export class Human implements HumanControl {
   readonly footIK: FootIK;
   readonly expression: Face;
   private readonly look: LookAt;
+  private readonly ragdoll: BodyRagdoll;
+  private fallT = 0;
+  private getUpPose: PoseSnapshot | null = null;
+  private readonly translatedBones: Set<TransformNode>;
 
   constructor(
     template: HumanTemplate,
@@ -127,16 +136,30 @@ export class Human implements HumanControl {
     this.root.rotation.y = heading;
 
     this.expression = new Face(this.meshes, this.bones, () => this.heading);
+    this.ragdoll = new BodyRagdoll(this.bones, physics);
+    this.translatedBones = new Set([this.bones.get('Bip01')!, this.bones.get('Bip01 Pelvis')!]);
+    this.physicsWorld = physics;
     const lean = new Lean(this.bones, () => this.character.velocity);
     this.look = new LookAt(this.bones, () => this.heading);
     this.footIK = new FootIK(this.bones, physics, () => this.root, () => this.character.onGround && this.state !== 'air');
+    const upright = () => this.state !== 'fallen' && this.state !== 'gettingUp';
     this.postPose.push(
-      (dt) => lean.update(dt),
+      () => {
+        if (this.state === 'fallen') this.ragdoll.drive();
+        if (this.state === 'gettingUp' && this.getUpPose) {
+          const t = Math.min(1, this.fallT / 1.1);
+          this.getUpPose.apply(1 - t * t * (3 - 2 * t), this.translatedBones);
+        }
+      },
+      (dt) => upright() && lean.update(dt),
       (dt) => {
-        this.look.target = this.lookTarget;
+        this.look.target = upright() ? this.lookTarget : null;
         this.look.update(dt);
       },
-      (dt) => this.footIK.update(dt),
+      (dt) => {
+        this.footIK.enabled = upright();
+        this.footIK.update(dt);
+      },
       (dt) => {
         const effort = clamp((this.speed - this.walkSpeed) / (this.runSpeed - this.walkSpeed), 0, 1);
         this.expression.mood = { smile: this.state === 'gesture' ? 1 : this.lookTarget ? 0.25 : 0, effort };
@@ -145,7 +168,12 @@ export class Human implements HumanControl {
     );
   }
 
+  /** Feet position; while lying on the ground, the point under the pelvis. */
   get position(): Vector3 {
+    if (this.state === 'fallen') {
+      const p = this.ragdoll.layout().pelvis;
+      return new Vector3(p.x, this.root.position.y, p.z);
+    }
     return this.character.position;
   }
 
@@ -190,6 +218,48 @@ export class Human implements HumanControl {
 
   lookAt(target: Vector3 | null): void {
     this.lookTarget = target?.clone() ?? null;
+  }
+
+  fall(push?: Vector3): void {
+    if (this.state === 'fallen' || this.state === 'gettingUp') return;
+    this.cancelTarget();
+    this.wish = null;
+    this.rootClip = null;
+    const v = this.character.velocity.clone();
+    this.character.suspend();
+    const forward = new Vector3(Math.sin(this.heading), 0, Math.cos(this.heading));
+    this.ragdoll.start(v, forward, push);
+    this.enter('fallen');
+    this.fallT = 0;
+    this.speed = 0;
+  }
+
+  private getUp(): void {
+    const { pelvis, headward } = this.ragdoll.layout();
+    const hit = this.physicsWorld.raycast(pelvis.add(new Vector3(0, 1, 0)), new Vector3(0, -1, 0), 3, { staticOnly: true });
+    const feet = new Vector3(pelvis.x, hit ? hit.point.y : 0, pelvis.z);
+    // lying on the back: stand up facing the feet; face down: facing where the head was
+    const b = (n: string) => this.bones.get(n)!;
+    [b('Bip01 L UpperArm'), b('Bip01 R UpperArm'), b('Bip01 Neck')].forEach(refresh);
+    const right = b('Bip01 R UpperArm').getAbsolutePosition().subtract(b('Bip01 L UpperArm').getAbsolutePosition());
+    const spineUp = b('Bip01 Neck').getAbsolutePosition().subtract(pelvis);
+    const chestForward = Vector3.Cross(spineUp, right);
+    const dir = chestForward.y > 0 ? headward.scale(-1) : headward;
+
+    const bip = b('Bip01');
+    refresh(bip);
+    const bipWorld = bip.getWorldMatrix().clone();
+    this.getUpPose = new PoseSnapshot(this.bones.values());
+    this.ragdoll.stop();
+    this.heading = Math.atan2(dir.x, dir.z);
+    this.character.resume(feet);
+    this.root.position.copyFrom(feet);
+    this.root.rotation.y = this.heading;
+    this.getUpPose.rebase(bip, bipWorld);
+    this.mixer.play('crouch');
+    this.mixer.blendTo({ crouch: 1 }, 0);
+    this.enter('gettingUp');
+    this.fallT = 0;
   }
 
   get gazeTarget(): Vector3 | null {
@@ -252,9 +322,28 @@ export class Human implements HumanControl {
       }
       case 'air':
         break;
+      case 'fallen':
+        this.fallT += dt;
+        if (this.ragdoll.settled(dt, this.fallT)) this.getUp();
+        break;
+      case 'gettingUp':
+        this.fallT += dt;
+        this.setVelocity(0, dt);
+        if (this.fallT > 1.3 && this.mixer.weight('idle') === 0) {
+          this.mixer.play('idle');
+          this.mixer.blendTo({ idle: 1 }, 1.0);
+        }
+        if (this.fallT > 2.4) {
+          this.getUpPose = null;
+          this.enter('idle');
+        }
+        break;
     }
-    if (this.state !== 'air' && this.airTime > 0.25 && Math.abs(c.velocity.y) > 1) this.state = 'air';
+    const physical = this.state === 'fallen' || this.state === 'gettingUp';
+    if (!physical && this.state !== 'air' && this.airTime > 0.25 && Math.abs(c.velocity.y) > 1) this.state = 'air';
     if (this.state === 'air' && c.onGround) this.enterMoving(Math.hypot(c.velocity.x, c.velocity.z));
+    // hard landings from a height knock people over
+    if (this.state === 'air' && c.velocity.y < -7) this.fall();
     this.mixer.update(dt);
   }
 
@@ -459,6 +548,7 @@ export class Human implements HumanControl {
   }
 
   dispose(): void {
+    this.ragdoll.stop();
     this.cancelTarget();
     this.character.dispose();
     this.mixer.dispose();

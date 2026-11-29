@@ -99,6 +99,20 @@ async function main(): Promise<void> {
     }
   };
 
+  // running into someone knocks them over
+  const knockovers = () => {
+    for (const a of humans) {
+      if (a.state !== 'moving' || a.speed < 2.2) continue;
+      const fwd = new Vector3(Math.sin(a.heading), 0, Math.cos(a.heading));
+      for (const b of humans) {
+        if (b === a || b.state === 'fallen' || b.state === 'gettingUp') continue;
+        const d = b.position.subtract(a.position);
+        d.y = 0;
+        if (d.length() < 0.62 && Vector3.Dot(d.normalize(), fwd) > 0.5) b.fall(fwd.scale(a.speed * 45).add(new Vector3(0, 15, 0)));
+      }
+    }
+  };
+
   scene.onBeforeRenderObservable.add(() => {
     const dt = Math.min(engine.getDeltaTime() / 1000, 0.1);
     if ((gazeTimer -= dt) <= 0) {
@@ -107,6 +121,7 @@ async function main(): Promise<void> {
     }
     for (const c of controllers.values()) c.update(dt);
     for (const h of humans) h.update(dt);
+    knockovers();
     physics.step(dt);
     for (const h of humans) h.sync(dt);
     if (selected) {

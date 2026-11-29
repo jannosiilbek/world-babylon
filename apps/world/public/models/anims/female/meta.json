@@ -43,5 +43,8 @@
  },
  "wave": {
   "leftForwardPhase": 0.39156626506024095
+ },
+ "crouch": {
+  "leftForwardPhase": 0.2953020134228188
  }
 }
