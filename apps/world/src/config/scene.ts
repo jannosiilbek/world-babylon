@@ -15,9 +15,13 @@ export const ITEMS: ItemPlacement[] = [
   { type: 'ball', at: [3, 0, -5], color: '#2b6fd9', radius: 0.35 },
 ];
 
-/** Humans: name, spawn [x, z], heading in degrees. */
-export const HUMANS: { name: string; at: [number, number]; heading?: number }[] = [
-  { name: 'Alex', at: [0, 0], heading: 180 },
-  { name: 'Sam', at: [2, 2] },
-  { name: 'Robin', at: [-2, 3], heading: 90 },
+/** People: name, Rocketbox avatar, which mocap set they move with, spawn [x, z], heading in degrees. */
+export const HUMANS: { name: string; avatar: string; clips: 'male' | 'female'; at: [number, number]; heading?: number }[] = [
+  { name: 'Alex', avatar: 'Male_Adult_01', clips: 'male', at: [0, 0], heading: 180 },
+  { name: 'Sam', avatar: 'Male_Adult_08', clips: 'male', at: [2, 2] },
+  { name: 'Robin', avatar: 'Female_Adult_01', clips: 'female', at: [-2, 3], heading: 90 },
+  { name: 'Maya', avatar: 'Female_Adult_08', clips: 'female', at: [3, -2], heading: -60 },
+  { name: 'Lena', avatar: 'Female_Adult_11', clips: 'female', at: [-3, -2], heading: 30 },
+  { name: 'Theo', avatar: 'Male_Adult_05', clips: 'male', at: [-1, 6], heading: 200 },
+  { name: 'Jordan', avatar: 'Male_Adult_17', clips: 'male', at: [4, 5], heading: 250 },
 ];

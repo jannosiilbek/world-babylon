@@ -71,21 +71,39 @@ function tuneAvatarMaterials(avatar: AssetContainer): void {
 /** Bones whose translation comes from the clip; others keep the avatar's own proportions. */
 const TRANSLATED_BONES = new Set(['Bip01', 'Bip01 Pelvis']);
 
+/** One gendered set of mocap clips, shared by every avatar that uses it. */
+export type ClipSet = Record<ClipName, Clip>;
+
+const clipSets = new Map<string, Promise<ClipSet>>();
+
+/** Loads (once per URL) the clips in `<clipsUrl>/<name>.glb` with their `meta.json`. */
+export function loadClipSet(scene: Scene, clipsUrl: string): Promise<ClipSet> {
+  let p = clipSets.get(clipsUrl);
+  if (!p) {
+    p = (async () => {
+      const [meta, ...containers] = await Promise.all([
+        fetch(`${clipsUrl}/meta.json`).then((r) => r.json() as Promise<Record<string, { leftForwardPhase: number }>>),
+        ...CLIP_NAMES.map((n) => LoadAssetContainerAsync(`${clipsUrl}/${n}.glb`, scene)),
+      ]);
+      const clips = {} as ClipSet;
+      CLIP_NAMES.forEach((name, i) => {
+        const group = containers[i]!.animationGroups[0]!;
+        const loop = LOOPS.has(name);
+        const root = extractRootMotion(group, loop);
+        root.leftForwardPhase = meta[name]?.leftForwardPhase ?? 0;
+        clips[name] = { name, group, loop, root };
+      });
+      return clips;
+    })();
+    clipSets.set(clipsUrl, p);
+  }
+  return p;
+}
+
+/** A skinned avatar plus the clip set it moves with. */
 export async function loadHumanTemplate(scene: Scene, avatarUrl: string, clipsUrl: string): Promise<HumanTemplate> {
-  const [avatar, meta, ...containers] = await Promise.all([
-    LoadAssetContainerAsync(avatarUrl, scene),
-    fetch(`${clipsUrl}/meta.json`).then((r) => r.json() as Promise<Record<string, { leftForwardPhase: number }>>),
-    ...CLIP_NAMES.map((n) => LoadAssetContainerAsync(`${clipsUrl}/${n}.glb`, scene)),
-  ]);
+  const [avatar, clips] = await Promise.all([LoadAssetContainerAsync(avatarUrl, scene), loadClipSet(scene, clipsUrl)]);
   tuneAvatarMaterials(avatar);
-  const clips = {} as Record<ClipName, Clip>;
-  CLIP_NAMES.forEach((name, i) => {
-    const group = containers[i]!.animationGroups[0]!;
-    const loop = LOOPS.has(name);
-    const root = extractRootMotion(group, loop);
-    root.leftForwardPhase = meta[name]?.leftForwardPhase ?? 0;
-    clips[name] = { name, group, loop, root };
-  });
   return { avatar, clips };
 }
 

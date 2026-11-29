@@ -29,12 +29,6 @@
  "run_stop": {
   "leftForwardPhase": 0.15789473684210525
  },
- "walk_to_run": {
-  "leftForwardPhase": 0.21428571428571427
- },
- "run_to_walk": {
-  "leftForwardPhase": 0.20833333333333334
- },
  "turn_left_90": {
   "leftForwardPhase": 0.18571428571428572
  },

@@ -41,9 +41,11 @@ async function main(): Promise<void> {
 
   spawnItems({ scene, physics, shadows, textures: `${BASE}textures/` }, ITEMS);
 
-  const template = await loadHumanTemplate(scene, `${BASE}models/Male_Adult_01.glb`, `${BASE}models/anims`);
-  const humans = HUMANS.map((h) => {
-    const human = new Human(template, physics, h.name, new Vector3(h.at[0], 0, h.at[1]), ((h.heading ?? 0) * Math.PI) / 180);
+  const templates = await Promise.all(
+    HUMANS.map((h) => loadHumanTemplate(scene, `${BASE}models/${h.avatar}.glb`, `${BASE}models/anims/${h.clips}`)),
+  );
+  const humans = HUMANS.map((h, i) => {
+    const human = new Human(templates[i]!, physics, h.name, new Vector3(h.at[0], 0, h.at[1]), ((h.heading ?? 0) * Math.PI) / 180);
     human.meshes.forEach((m) => shadows.addShadowCaster(m));
     return human;
   });
