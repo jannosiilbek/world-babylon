@@ -1,26 +1,16 @@
 import { Engine } from '@babylonjs/core/Engines/engine';
 import { Scene } from '@babylonjs/core/scene';
 import { ArcRotateCamera } from '@babylonjs/core/Cameras/arcRotateCamera';
-import { DirectionalLight } from '@babylonjs/core/Lights/directionalLight';
-import { CascadedShadowGenerator } from '@babylonjs/core/Lights/Shadows/cascadedShadowGenerator';
-import '@babylonjs/core/Lights/Shadows/shadowGeneratorSceneComponent';
 import { Vector3 } from '@babylonjs/core/Maths/math.vector';
-import { Color4 } from '@babylonjs/core/Maths/math.color';
-import { CubeTexture } from '@babylonjs/core/Materials/Textures/cubeTexture';
-import { Texture } from '@babylonjs/core/Materials/Textures/texture';
-import { PBRMaterial } from '@babylonjs/core/Materials/PBR/pbrMaterial';
 import { TransformNode } from '@babylonjs/core/Meshes/transformNode';
-import { CreateGround } from '@babylonjs/core/Meshes/Builders/groundBuilder';
 import { PointerEventTypes } from '@babylonjs/core/Events/pointerEvents';
-import { DefaultRenderingPipeline } from '@babylonjs/core/PostProcesses/RenderPipeline/Pipelines/defaultRenderingPipeline';
-import { ImageProcessingConfiguration } from '@babylonjs/core/Materials/imageProcessingConfiguration';
 import '@babylonjs/core/Helpers/sceneHelpers';
 import '@babylonjs/core/Culling/ray'; // enables scene.pick
-import '@babylonjs/core/Materials/Textures/Loaders/envTextureLoader';
 import { createPhysics } from '@world/physics';
 import { Human, KeyboardController, WanderBrain, loadHumanTemplate, type Controller, type HumanControl } from '@world/humans';
 import { spawnItems } from '@world/items';
 import { HUMANS, ITEMS } from './config/scene';
+import { createEnvironment, createGround } from './render/environment';
 import './styles.css';
 
 const BASE = import.meta.env.BASE_URL;
@@ -30,62 +20,26 @@ async function main(): Promise<void> {
   const engine = new Engine(canvas, true, { stencil: true }, true);
   const scene = new Scene(engine);
   scene.useRightHandedSystem = true; // matches glTF and Jolt
-  scene.clearColor = new Color4(0.75, 0.82, 0.9, 1);
-
-  const env = CubeTexture.CreateFromPrefilteredData(`${BASE}env/environment.env`, scene);
-  scene.environmentTexture = env;
-  scene.environmentIntensity = 0.9;
-  scene.createDefaultSkybox(env, true, 400, 0.35);
-
-  const sun = new DirectionalLight('sun', new Vector3(-0.5, -1, -0.35).normalize(), scene);
-  sun.intensity = 3;
-  const shadows = new CascadedShadowGenerator(2048, sun);
-  shadows.usePercentageCloserFiltering = true;
-  shadows.stabilizeCascades = true;
-  shadows.lambda = 0.9;
-  shadows.shadowMaxZ = 60;
-  shadows.autoCalcDepthBounds = true;
-
   const camera = new ArcRotateCamera('cam', -Math.PI / 2, 1.2, 7, new Vector3(0, 1.2, 0), scene);
   camera.lowerRadiusLimit = 2;
   camera.upperRadiusLimit = 30;
+  camera.maxZ = 1500;
   camera.upperBetaLimit = 1.52;
   camera.wheelDeltaPercentage = 0.02;
   camera.minZ = 0.05;
   camera.attachControl(canvas, true);
 
-  const pipeline = new DefaultRenderingPipeline('post', true, scene, [camera]);
-  pipeline.samples = 4;
-  pipeline.fxaaEnabled = true;
-  pipeline.imageProcessing.toneMappingEnabled = true;
-  pipeline.imageProcessing.toneMappingType = ImageProcessingConfiguration.TONEMAPPING_ACES;
-  pipeline.imageProcessing.exposure = 1.1;
+  const { shadows } = createEnvironment(scene, camera, BASE);
 
   const physics = await createPhysics();
 
-  const ground = CreateGround('ground', { width: 200, height: 200 }, scene);
-  ground.receiveShadows = true;
-  ground.isPickable = true;
-  const gm = new PBRMaterial('ground', scene);
-  const tex = (n: string) => {
-    const t = new Texture(`${BASE}textures/grass_${n}.jpg`, scene);
-    t.uScale = t.vScale = 80;
-    return t;
-  };
-  gm.albedoTexture = tex('Color');
-  gm.bumpTexture = tex('NormalGL');
-  gm.metallicTexture = tex('Roughness');
-  gm.useRoughnessFromMetallicTextureGreen = true;
-  gm.useRoughnessFromMetallicTextureAlpha = false;
-  gm.metallic = 0;
-  gm.roughness = 1;
-  ground.material = gm;
+  const ground = createGround(scene, BASE);
   // ground collider: a slab whose top face is y = 0
   const slab = new TransformNode('ground-body', scene);
   slab.position.y = -0.5;
   physics.addBody(slab, { kind: 'box', size: [200, 1, 200] }, { motion: 'static' });
 
-  spawnItems({ scene, physics, shadows }, ITEMS);
+  spawnItems({ scene, physics, shadows, textures: `${BASE}textures/` }, ITEMS);
 
   const template = await loadHumanTemplate(scene, `${BASE}models/Male_Adult_01.glb`, `${BASE}models/anims`);
   const humans = HUMANS.map((h) => {

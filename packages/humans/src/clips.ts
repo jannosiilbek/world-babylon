@@ -5,6 +5,8 @@ import type { Node } from '@babylonjs/core/node';
 import { Quaternion, Vector3 } from '@babylonjs/core/Maths/math.vector';
 import { LoadAssetContainerAsync } from '@babylonjs/core/Loading/sceneLoader';
 import type { AssetContainer } from '@babylonjs/core/assetContainer';
+import { PBRMaterial } from '@babylonjs/core/Materials/PBR/pbrMaterial';
+import { Color3 } from '@babylonjs/core/Maths/math.color';
 
 /** Every mocap clip the human uses (files `<clipsUrl>/<name>.glb`, built by tools/rocketbox/export.py). */
 export const CLIP_NAMES = [
@@ -47,6 +49,25 @@ export interface HumanTemplate {
   clips: Record<ClipName, Clip>;
 }
 
+/**
+ * The FBX->glTF export leaves metallic at the glTF default of 1, which renders skin like metal.
+ * Make skin and cloth dielectric and give skin screen-space subsurface scattering.
+ */
+function tuneAvatarMaterials(avatar: AssetContainer): void {
+  for (const m of avatar.materials) {
+    if (!(m instanceof PBRMaterial)) continue;
+    m.metallic = 0;
+    m.enableSpecularAntiAliasing = true;
+    if (m.name.includes('opacity')) {
+      m.roughness = 0.55; // hair and lashes keep the exported alpha blend
+      continue;
+    }
+    m.roughness = m.name.includes('head') ? 0.55 : 0.7;
+    m.subSurface.isScatteringEnabled = true;
+    m.subSurface.scatteringDiffusionProfile = new Color3(0.75, 0.25, 0.2);
+  }
+}
+
 /** Bones whose translation comes from the clip; others keep the avatar's own proportions. */
 const TRANSLATED_BONES = new Set(['Bip01', 'Bip01 Pelvis']);
 
@@ -56,6 +77,7 @@ export async function loadHumanTemplate(scene: Scene, avatarUrl: string, clipsUr
     fetch(`${clipsUrl}/meta.json`).then((r) => r.json() as Promise<Record<string, { leftForwardPhase: number }>>),
     ...CLIP_NAMES.map((n) => LoadAssetContainerAsync(`${clipsUrl}/${n}.glb`, scene)),
   ]);
+  tuneAvatarMaterials(avatar);
   const clips = {} as Record<ClipName, Clip>;
   CLIP_NAMES.forEach((name, i) => {
     const group = containers[i]!.animationGroups[0]!;

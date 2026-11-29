@@ -56,7 +56,7 @@ export async function createPhysics(): Promise<PhysicsWorld> {
 
 export class PhysicsWorld {
   private readonly jolt: JoltInterfaceT;
-  private readonly bodies = new Map<number, { id: JoltBodyID; node: TransformNode }>();
+  private readonly bodies = new Map<number, BodyState>();
   private readonly characters = new Set<CharacterImpl>();
   private accumulator = 0;
   private readonly tmpV: InstanceType<JoltModule['Vec3']>;
@@ -120,7 +120,10 @@ export class PhysicsWorld {
     const id = this.bodyInterface.CreateAndAddBody(settings, J.EActivation_Activate);
     J.destroy(settings);
     const key = id.GetIndexAndSequenceNumber();
-    if (opts.motion !== 'static') this.bodies.set(key, { id, node });
+    if (opts.motion !== 'static') {
+      const p = node.position.clone();
+      this.bodies.set(key, { id, node, prevP: p, curP: p.clone(), prevQ: q.clone(), curQ: q.clone() });
+    }
     return {
       node,
       applyImpulse: (i) => this.bodyInterface.AddImpulse(id, new J.Vec3(i.x, i.y, i.z)),
@@ -159,20 +162,31 @@ export class PhysicsWorld {
     return s.Create().Get();
   }
 
-  /** Advance with a fixed 60 Hz step, then copy body transforms to their nodes. */
+  /**
+   * Advance with a fixed 60 Hz step, then show bodies and characters interpolated between the
+   * last two steps, so motion stays smooth on displays faster or slower than the physics rate.
+   */
   step(dt: number): void {
     this.accumulator = Math.min(this.accumulator + dt, 0.25);
     while (this.accumulator >= FIXED_DT) {
       for (const c of this.characters) c.update(FIXED_DT);
       this.jolt.Step(FIXED_DT, 1);
       this.accumulator -= FIXED_DT;
+      for (const b of this.bodies.values()) {
+        b.prevP.copyFrom(b.curP);
+        b.prevQ.copyFrom(b.curQ);
+        this.bodyInterface.GetPositionAndRotation(b.id, this.tmpR, this.tmpQ);
+        b.curP.set(this.tmpR.GetX(), this.tmpR.GetY(), this.tmpR.GetZ());
+        b.curQ.set(this.tmpQ.GetX(), this.tmpQ.GetY(), this.tmpQ.GetZ(), this.tmpQ.GetW());
+      }
+      for (const c of this.characters) c.capture();
     }
-    for (const { id, node } of this.bodies.values()) {
-      this.bodyInterface.GetPositionAndRotation(id, this.tmpR, this.tmpQ);
-      node.position.set(this.tmpR.GetX(), this.tmpR.GetY(), this.tmpR.GetZ());
-      node.rotationQuaternion!.set(this.tmpQ.GetX(), this.tmpQ.GetY(), this.tmpQ.GetZ(), this.tmpQ.GetW());
+    const alpha = this.accumulator / FIXED_DT;
+    for (const b of this.bodies.values()) {
+      Vector3.LerpToRef(b.prevP, b.curP, alpha, b.node.position);
+      Quaternion.SlerpToRef(b.prevQ, b.curQ, alpha, b.node.rotationQuaternion!);
     }
-    for (const c of this.characters) c.sync();
+    for (const c of this.characters) c.interpolate(alpha);
   }
 
   private rayKit?: ReturnType<PhysicsWorld['makeRayKit']>;
@@ -225,6 +239,16 @@ export class PhysicsWorld {
 
 type JoltInterfaceT = InstanceType<JoltModule['JoltInterface']>;
 
+/** A moving body's last two fixed-step transforms, for interpolated rendering. */
+interface BodyState {
+  id: JoltBodyID;
+  node: TransformNode;
+  prevP: Vector3;
+  prevQ: Quaternion;
+  curP: Vector3;
+  curQ: Quaternion;
+}
+
 class CharacterImpl implements Character {
   readonly position = new Vector3();
   readonly velocity = new Vector3();
@@ -274,6 +298,8 @@ class CharacterImpl implements Character {
     this.update_.mStickToFloorStepDown = new J.Vec3(0, -0.4, 0);
     this.gravity = new J.Vec3(0, GRAVITY, 0);
     this.position.copyFrom(p);
+    this.prevP.copyFrom(p);
+    this.curP.copyFrom(p);
   }
 
   jump(speed: number): void {
@@ -306,12 +332,21 @@ class CharacterImpl implements Character {
     cv.ExtendedUpdate(dt, this.gravity, this.update_, f.bp, f.ol, f.body, f.shape, this.world.scratch.jolt.GetTempAllocator());
   }
 
-  sync(): void {
+  private readonly prevP = new Vector3();
+  private readonly curP = new Vector3();
+
+  /** Record the state after a fixed step. */
+  capture(): void {
+    this.prevP.copyFrom(this.curP);
     const p = this.cv.GetPosition();
-    this.position.set(p.GetX(), p.GetY() - this.halfHeight, p.GetZ());
+    this.curP.set(p.GetX(), p.GetY() - this.halfHeight, p.GetZ());
     const v = this.cv.GetLinearVelocity();
     this.velocity.set(v.GetX(), v.GetY(), v.GetZ());
     this.onGround = this.cv.GetGroundState() === this.world.J.EGroundState_OnGround;
+  }
+
+  interpolate(alpha: number): void {
+    Vector3.LerpToRef(this.prevP, this.curP, alpha, this.position);
   }
 
   dispose(): void {

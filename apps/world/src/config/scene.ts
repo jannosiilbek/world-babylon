@@ -9,7 +9,7 @@ export const ITEMS: ItemPlacement[] = [
   { type: 'pillar', at: [-5, 0, 4] },
   { type: 'pillar', at: [-9, 0, -4] },
   { type: 'pillar', at: [-9, 0, 4] },
-  { type: 'block', at: [-7, 3, 0], size: [5, 0.4, 9.2], color: '#e8e2d6' },
+  { type: 'block', at: [-7, 3, 0], size: [5, 0.4, 9.2] },
   ...[0, 1, 2, 3, 4, 5].map((i): ItemPlacement => ({ type: 'crate', at: [-2 + (i % 3) * 0.62, Math.floor(i / 3) * 0.62, -6] })),
   { type: 'ball', at: [2, 0, -3] },
   { type: 'ball', at: [3, 0, -5], color: '#2b6fd9', radius: 0.35 },
