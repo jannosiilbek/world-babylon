@@ -175,20 +175,46 @@ export class PhysicsWorld {
     for (const c of this.characters) c.sync();
   }
 
-  /** Closest hit along a ray, or null. */
-  raycast(from: Vector3, dir: Vector3, maxDist = 100): { point: Vector3; distance: number } | null {
+  private rayKit?: ReturnType<PhysicsWorld['makeRayKit']>;
+
+  private makeRayKit() {
     const J = this.J;
-    const ray = new J.RRayCast(new J.RVec3(from.x, from.y, from.z), new J.Vec3(dir.x * maxDist, dir.y * maxDist, dir.z * maxDist));
-    const settings = new J.RayCastSettings();
-    const collector = new J.CastRayClosestHitCollisionCollector();
-    const bp = new J.DefaultBroadPhaseLayerFilter(this.jolt.GetObjectVsBroadPhaseLayerFilter(), LAYER_MOVING);
-    const ol = new J.DefaultObjectLayerFilter(this.jolt.GetObjectLayerPairFilter(), LAYER_MOVING);
-    const bf = new J.BodyFilter();
-    const sf = new J.ShapeFilter();
-    this.system.GetNarrowPhaseQuery().CastRay(ray, settings, collector, bp, ol, bf, sf);
-    const hit = collector.HadHit() ? collector.mHit.mFraction * maxDist : null;
-    [ray, settings, collector, bp, ol, bf, sf].forEach((o) => J.destroy(o));
-    return hit === null ? null : { distance: hit, point: from.add(dir.scale(hit)) };
+    return {
+      ray: new J.RRayCast(),
+      settings: new J.RayCastSettings(),
+      collector: new J.CastRayClosestHitCollisionCollector(),
+      bp: new J.DefaultBroadPhaseLayerFilter(this.jolt.GetObjectVsBroadPhaseLayerFilter(), LAYER_MOVING),
+      all: new J.DefaultObjectLayerFilter(this.jolt.GetObjectLayerPairFilter(), LAYER_MOVING),
+      statics: new J.SpecifiedObjectLayerFilter(LAYER_STATIC),
+      bf: new J.BodyFilter(),
+      sf: new J.ShapeFilter(),
+      at: new J.RVec3(),
+    };
+  }
+
+  /**
+   * Closest hit along a ray, or null. `staticOnly` ignores everything that moves
+   * (characters, crates) so feet can probe the ground without hitting their own capsule.
+   */
+  raycast(
+    from: Vector3,
+    dir: Vector3,
+    maxDist = 100,
+    opts: { staticOnly?: boolean } = {},
+  ): { point: Vector3; normal: Vector3; distance: number } | null {
+    const k = (this.rayKit ??= this.makeRayKit());
+    k.ray.mOrigin.Set(from.x, from.y, from.z);
+    k.ray.mDirection.Set(dir.x * maxDist, dir.y * maxDist, dir.z * maxDist);
+    k.collector.Reset();
+    this.system.GetNarrowPhaseQuery().CastRay(k.ray, k.settings, k.collector, k.bp, opts.staticOnly ? k.statics : k.all, k.bf, k.sf);
+    if (!k.collector.HadHit()) return null;
+    const hit = k.collector.mHit;
+    const distance = hit.mFraction * maxDist;
+    const point = from.add(dir.scale(distance));
+    const body = this.system.GetBodyLockInterfaceNoLock().TryGetBody(hit.mBodyID);
+    k.at.Set(point.x, point.y, point.z);
+    const n = body.GetWorldSpaceSurfaceNormal(hit.mSubShapeID2, k.at);
+    return { distance, point, normal: new Vector3(n.GetX(), n.GetY(), n.GetZ()) };
   }
 
   /** @internal shared scratch for characters */

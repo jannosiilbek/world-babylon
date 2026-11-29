@@ -14,8 +14,21 @@ out_dir = os.path.join(ROOT, "..", "..", "apps", "world", "public", "models")
 # name in the app -> Rocketbox clip
 CLIPS = {
     "idle": "m_idle_neutral_01",
+    "idle_b": "m_idle_neutral_03",
+    "idle_c": "m_idle_neutral_05",
+    "look_around": "m_idle_look_around_01",
     "walk": "m_walk_neutral_01",
     "run": "m_run_neutral_01",
+    "walk_start": "m_walk_start",
+    "walk_stop": "m_walk_stop",
+    "run_start": "m_run_start",
+    "run_stop": "m_run_stop",
+    "walk_to_run": "m_walk_to_run",
+    "run_to_walk": "m_run_to_walk",
+    "turn_left_90": "m_turn_left_90",
+    "turn_right_90": "m_turn_right_90",
+    "turn_left_180": "m_turn_left_180",
+    "turn_right_180": "m_turn_right_180",
     "wave": "m_wave_01",
 }
 OPTS = dict(use_anim=True, ignore_leaf_bones=True, automatic_bone_orientation=False, global_scale=1.0)
@@ -38,6 +51,7 @@ bpy.ops.export_scene.gltf(filepath=path, export_animations=False, export_image_f
 print("WROTE", path, os.path.getsize(path))
 
 # clips
+meta = {}
 for name, clip in CLIPS.items():
     reset()
     bpy.ops.import_scene.fbx(filepath=os.path.join(src, "anims", f"{clip}.fbx"), **OPTS)
@@ -45,7 +59,18 @@ for name, clip in CLIPS.items():
         if o.type not in ("ARMATURE",):
             bpy.data.objects.remove(o, do_unlink=True)
     arm = next(o for o in bpy.data.objects if o.type == "ARMATURE")
-    arm.animation_data.action.name = name
+    action = arm.animation_data.action
+    action.name = name
+    # gait phase (0..1) where the left foot is furthest ahead of the right; glTF +Z = Blender -Y
+    f0, f1 = int(action.frame_range[0]), int(action.frame_range[1])
+    best, best_f = -1e9, f0
+    for f in range(f0, f1 + 1):
+        bpy.context.scene.frame_set(f)
+        l = arm.matrix_world @ arm.pose.bones["Bip01 L Foot"].head
+        r = arm.matrix_world @ arm.pose.bones["Bip01 R Foot"].head
+        if -(l.y - r.y) > best:
+            best, best_f = -(l.y - r.y), f
+    meta[name] = {"leftForwardPhase": (best_f - f0) / max(1, f1 - f0)}
     path = os.path.join(out_dir, "anims", f"{name}.glb")
     bpy.ops.export_scene.gltf(
         filepath=path,
@@ -56,3 +81,8 @@ for name, clip in CLIPS.items():
         **GLTF,
     )
     print("WROTE", path, os.path.getsize(path))
+
+import json
+with open(os.path.join(out_dir, "anims", "meta.json"), "w") as fh:
+    json.dump(meta, fh, indent=1)
+print("META", meta)

@@ -1,13 +1,12 @@
-import '@babylonjs/loaders/glTF/2.0';
-import type { Scene } from '@babylonjs/core/scene';
-import { AnimationGroup } from '@babylonjs/core/Animations/animationGroup';
 import type { Node } from '@babylonjs/core/node';
 import type { AbstractMesh } from '@babylonjs/core/Meshes/abstractMesh';
+import type { AnimationGroup } from '@babylonjs/core/Animations/animationGroup';
 import { TransformNode } from '@babylonjs/core/Meshes/transformNode';
 import { Vector3 } from '@babylonjs/core/Maths/math.vector';
-import { LoadAssetContainerAsync } from '@babylonjs/core/Loading/sceneLoader';
-import type { AssetContainer } from '@babylonjs/core/assetContainer';
 import type { Character, PhysicsWorld } from '@world/physics';
+import { retarget, sampleRoot, type Clip, type ClipName, type HumanTemplate } from './clips';
+import { Mixer } from './mixer';
+import { FootIK, Lean, LookAt } from './procedural';
 
 /**
  * Everything that can drive a human: the keyboard, an AI brain, a script or a remote agent.
@@ -20,6 +19,8 @@ export interface HumanControl {
   /** Facing angle around Y, radians; 0 looks down +Z. */
   readonly heading: number;
   readonly state: HumanState;
+  /** Current ground speed (m/s). */
+  readonly speed: number;
   /** Walk (or run) along a direction until told otherwise. null stops. */
   move(direction: Vector3 | null, run?: boolean): void;
   /** Walk to a point and stop there. Resolves true on arrival, false if interrupted. */
@@ -28,77 +29,28 @@ export interface HumanControl {
   jump(): void;
   /** Play a one-shot gesture. */
   gesture(name: 'wave'): void;
-  lookAt(target: Vector3): void;
+  /** Turn on the spot to face a point. */
+  face(target: Vector3): void;
+  /** Keep the head (and eyes) on a point, or null to look around freely. */
+  lookAt(target: Vector3 | null): void;
 }
 
-export type HumanState = 'idle' | 'walk' | 'run' | 'air' | 'gesture';
+export type HumanState = 'idle' | 'turning' | 'starting' | 'moving' | 'stopping' | 'gesture' | 'air';
 
-export interface HumanTemplate {
-  avatar: AssetContainer;
-  /** Mocap clips by name, each on its own source skeleton, made in-place. */
-  clips: Record<string, AnimationGroup>;
-  /** Ground speed each clip was captured at (m/s), from its extracted root motion. */
-  speeds: Record<string, number>;
+/** Root-motion driven one-shot currently playing. */
+interface RootClip {
+  clip: Clip;
+  /** heading and clip time when it started */
+  h0: number;
+  last: { x: number; z: number; yaw: number };
+  fadeOut: number;
 }
 
-/** Clip names the human knows how to use; the template should provide all of them. */
-export const CLIP_NAMES = ['idle', 'walk', 'run', 'wave'] as const;
-
-/** Bones whose translation comes from the clip; others keep the avatar's own proportions. */
-const TRANSLATED_BONES = new Set(['Bip01', 'Bip01 Pelvis']);
-
-const TURN_RATE = 8; // rad/s
-const BLEND_RATE = 6; // weight/s
-
-/** Loads a skinned avatar and the mocap clips (`<clipsUrl>/<name>.glb`). */
-export async function loadHumanTemplate(scene: Scene, avatarUrl: string, clipsUrl: string): Promise<HumanTemplate> {
-  const [avatar, ...clipContainers] = await Promise.all([
-    LoadAssetContainerAsync(avatarUrl, scene),
-    ...CLIP_NAMES.map((n) => LoadAssetContainerAsync(`${clipsUrl}/${n}.glb`, scene)),
-  ]);
-  const clips = Object.fromEntries(CLIP_NAMES.map((n, i) => [n, clipContainers[i]!.animationGroups[0]!]));
-  const speeds = Object.fromEntries(Object.entries(clips).map(([n, g]) => [n, extractRootMotion(g)]));
-  return { avatar, clips, speeds };
-}
-
-/**
- * Rocketbox locomotion clips carry their forward travel on the `Bip01` root bone, so a looping
- * clip would push the body ahead and snap it back every cycle. Remove the linear horizontal drift
- * (keeping sway and bob) and return the travel speed, which physics then supplies instead.
- */
-export function extractRootMotion(clip: AnimationGroup): number {
-  const ta = clip.targetedAnimations.find((t) => (t.target as Node).name === 'Bip01' && t.animation.targetProperty === 'position');
-  if (!ta) return 0;
-  const keys = ta.animation.getKeys();
-  const first = keys[0]!.value as Vector3;
-  const last = keys[keys.length - 1]!.value as Vector3;
-  const span = keys[keys.length - 1]!.frame - keys[0]!.frame;
-  if (span <= 0) return 0;
-  const dx = last.x - first.x;
-  const dz = last.z - first.z;
-  for (const k of keys) {
-    const t = (k.frame - keys[0]!.frame) / span;
-    const v = (k.value as Vector3).clone();
-    v.x -= dx * t;
-    v.z -= dz * t;
-    k.value = v;
-  }
-  ta.animation.setKeys(keys);
-  return Math.hypot(dx, dz) / (span / ta.animation.framePerSecond);
-}
-
-/** Rebinds a clip onto one human's bones by name. */
-function retarget(id: string, name: string, clip: AnimationGroup, bones: Map<string, Node>, scene: Scene): AnimationGroup {
-  const g = new AnimationGroup(`${id}:${name}`, scene);
-  for (const { animation, target } of clip.targetedAnimations) {
-    const bone = bones.get((target as Node).name);
-    if (!bone) continue;
-    if (animation.targetProperty === 'position' && !TRANSLATED_BONES.has(bone.name.slice(id.length + 1))) continue;
-    if (animation.targetProperty === 'scaling') continue;
-    g.addTargetedAnimation(animation, bone);
-  }
-  return g;
-}
+const FADE = 0.25; // s, default crossfade
+const STEER_WALK = 2.6; // rad/s while moving
+const STEER_RUN = 1.8;
+const SPEED_RESPONSE = 3.5; // 1/s, critically damped spring stiffness on ground speed
+const TURN_THRESHOLD = (55 * Math.PI) / 180;
 
 let nextId = 1;
 
@@ -106,18 +58,31 @@ export class Human implements HumanControl {
   readonly id: string;
   readonly root: TransformNode;
   readonly meshes: AbstractMesh[];
-  private readonly character: Character;
-  private readonly anims: Record<string, AnimationGroup>;
-  private readonly weights: Record<string, number> = {};
-  private dir: Vector3 | null = null;
-  private running = false;
-  private target: { point: Vector3; resolve: (ok: boolean) => void } | null = null;
-  private gestureLeft = 0;
-  private faceTarget: number | null = null;
+  /** Bone transform nodes by Rocketbox name (e.g. "Bip01 L Foot"). */
+  readonly bones: Map<string, TransformNode>;
   heading = 0;
   state: HumanState = 'idle';
-  private readonly walkSpeed: number;
-  private readonly runSpeed: number;
+  speed = 0;
+
+  private readonly character: Character;
+  private readonly mixer: Mixer;
+  private wish: { dir: Vector3; run: boolean } | null = null;
+  private target: { point: Vector3; run: boolean; braking: boolean; resolve: (ok: boolean) => void } | null = null;
+  private faceHeading: number | null = null;
+  private lookTarget: Vector3 | null = null;
+  private rootClip: RootClip | null = null;
+  private speedVel = 0;
+  private gaitPhase = 0;
+  private running = false;
+  private idleTimer = 8 + Math.random() * 10;
+  private idleClip: ClipName = 'idle';
+  private airTime = 0;
+  private stopPending: ClipName | null = null;
+  private stopWait = 0;
+  /** Called after the pose is final each frame (IK, look-at). */
+  readonly postPose: ((dt: number) => void)[] = [];
+  readonly footIK: FootIK;
+  private readonly look: LookAt;
 
   constructor(
     template: HumanTemplate,
@@ -128,11 +93,15 @@ export class Human implements HumanControl {
   ) {
     this.id = `human-${nextId++}`;
     const scene = template.avatar.scene;
-    const inst = template.avatar.instantiateModelsToScene((n) => `${this.id}:${n}`, false, { doNotInstantiate: true });
+    const prefix = this.id;
+    const inst = template.avatar.instantiateModelsToScene((n) => `${prefix}:${n}`, false, { doNotInstantiate: true });
     this.root = new TransformNode(this.id, scene);
     for (const n of inst.rootNodes) n.parent = this.root;
-    const bones = new Map<string, Node>(
-      this.root.getDescendants(false).map((n) => [n.name.slice(this.id.length + 1), n] as [string, Node]),
+    this.bones = new Map(
+      this.root
+        .getDescendants(false)
+        .filter((n): n is TransformNode => n instanceof TransformNode)
+        .map((n) => [n.name.slice(prefix.length + 1), n]),
     );
     this.meshes = this.root.getChildMeshes(false);
     for (const m of this.meshes) {
@@ -140,37 +109,57 @@ export class Human implements HumanControl {
       m.isPickable = true;
       m.alwaysSelectAsActiveMesh = true; // skinned bounds don't follow the animation
     }
-    this.walkSpeed = template.speeds['walk'] || 1.2;
-    this.runSpeed = template.speeds['run'] || 3;
-    this.anims = Object.fromEntries(
-      Object.entries(template.clips).map(([n, clip]) => [n, retarget(this.id, n, clip, bones, scene)]),
-    );
-    for (const [k, g] of Object.entries(this.anims)) {
-      g.stop();
-      g.start(k !== 'wave', 1);
-      g.weight = k === 'idle' ? 1 : 0;
-      this.weights[k] = k === 'idle' ? 1 : 0;
+    const groups = new Map<ClipName, { clip: Clip; group: AnimationGroup }>();
+    for (const clip of Object.values(template.clips)) {
+      groups.set(clip.name, { clip, group: retarget(prefix, clip, this.bones as Map<string, Node>, scene) });
     }
+    this.mixer = new Mixer(groups);
+    this.mixer.play('idle', { time: Math.random() * this.mixer.clip('idle').root.duration });
+    this.mixer.blendTo({ idle: 1 }, 0);
+    this.mixer.manual('walk');
+    this.mixer.manual('run');
+
     this.character = physics.createCharacter({ radius: 0.25, height: 1.8, position: spawn });
     this.heading = heading;
     this.root.position.copyFrom(spawn);
     this.root.rotation.y = heading;
+
+    const lean = new Lean(this.bones, () => this.character.velocity);
+    this.look = new LookAt(this.bones, () => this.heading);
+    this.footIK = new FootIK(this.bones, physics, () => this.root, () => this.character.onGround && this.state !== 'air');
+    this.postPose.push(
+      (dt) => lean.update(dt),
+      (dt) => {
+        this.look.target = this.lookTarget;
+        this.look.update(dt);
+      },
+      (dt) => this.footIK.update(dt),
+    );
   }
 
   get position(): Vector3 {
     return this.character.position;
   }
 
+  private get walkSpeed(): number {
+    return this.mixer.clip('walk').root.speed;
+  }
+
+  private get runSpeed(): number {
+    return this.mixer.clip('run').root.speed;
+  }
+
+  // ---- control API -------------------------------------------------------
+
   move(direction: Vector3 | null, run = false): void {
     this.cancelTarget();
-    this.setDir(direction, run);
+    this.setWish(direction, run);
   }
 
   goTo(point: Vector3, run = false): Promise<boolean> {
     this.cancelTarget();
     return new Promise((resolve) => {
-      this.target = { point: point.clone(), resolve };
-      this.running = run;
+      this.target = { point: point.clone(), run, braking: false, resolve };
     });
   }
 
@@ -179,96 +168,280 @@ export class Human implements HumanControl {
   }
 
   jump(): void {
-    this.character.jump(4.2);
+    if (this.state === 'idle' || this.state === 'moving') this.character.jump(4.2);
   }
 
   gesture(name: 'wave'): void {
-    const g = this.anims[name];
-    if (!g || this.state === 'air') return;
-    this.stop();
-    g.stop();
-    g.start(false, 1);
-    this.gestureLeft = g.to / 60 - 0.1;
+    if (this.state !== 'idle') return;
+    this.playRootClip(name, 'gesture');
   }
 
-  lookAt(target: Vector3): void {
-    this.faceTarget = Math.atan2(target.x - this.position.x, target.z - this.position.z);
+  face(target: Vector3): void {
+    this.faceHeading = Math.atan2(target.x - this.position.x, target.z - this.position.z);
   }
 
-  /** Called once per frame after physics stepped. */
+  lookAt(target: Vector3 | null): void {
+    this.lookTarget = target?.clone() ?? null;
+  }
+
+  get gazeTarget(): Vector3 | null {
+    return this.lookTarget;
+  }
+
+  // ---- per frame -----------------------------------------------------------
+
+  /** Called once per frame before physics steps: decides velocity and animation. */
   update(dt: number): void {
-    if (this.target) {
-      const to = this.target.point.subtract(this.position);
-      to.y = 0;
-      if (to.length() < 0.3) {
-        const done = this.target;
-        this.target = null;
-        this.setDir(null, false);
-        done.resolve(true);
-      } else this.setDir(to, this.running);
-    }
+    this.followTarget();
+    const c = this.character;
+    this.airTime = c.onGround ? 0 : this.airTime + dt;
+    const wishHeading = this.wish ? Math.atan2(this.wish.dir.x, this.wish.dir.z) : this.faceHeading;
+    const delta = wishHeading === null ? 0 : angleDiff(wishHeading, this.heading);
 
-    const speed = this.dir ? (this.running ? this.runSpeed : this.walkSpeed) : 0;
-    this.character.desiredVelocity.set(this.dir ? this.dir.x * speed : 0, 0, this.dir ? this.dir.z * speed : 0);
-
-    const want = this.dir ? Math.atan2(this.dir.x, this.dir.z) : this.faceTarget;
-    if (want !== null) {
-      const diff = Math.atan2(Math.sin(want - this.heading), Math.cos(want - this.heading));
-      this.heading += Math.sign(diff) * Math.min(Math.abs(diff), TURN_RATE * dt);
+    switch (this.state) {
+      case 'idle': {
+        if (this.airTime > 0.25) break;
+        if (this.wish || (this.faceHeading !== null && Math.abs(delta) > TURN_THRESHOLD)) {
+          if (Math.abs(delta) > TURN_THRESHOLD) this.startTurn(delta);
+          else this.startMoving();
+        } else {
+          this.faceHeading = null;
+          this.idleVariety(dt);
+        }
+        this.setVelocity(0, dt);
+        break;
+      }
+      case 'turning':
+      case 'starting':
+      case 'stopping':
+      case 'gesture': {
+        const done = this.driveRootClip(dt);
+        if (this.state === 'starting' && this.rootClip) this.rootClip.h0 += clampAbs(delta, STEER_WALK * 0.5 * dt);
+        if (this.state === 'stopping' && this.wish && this.mixer.time(this.rootClip!.clip.name) < 0.5) {
+          this.enterMoving(this.speed); // changed their mind right away
+        } else if (done) this.afterRootClip();
+        break;
+      }
+      case 'moving': {
+        const run = this.wish?.run ?? this.running;
+        this.running = run;
+        const top = run ? this.runSpeed : this.walkSpeed;
+        if (this.wish) {
+          // big reversals slow down to arc round instead of pivoting on the spot
+          const want = Math.abs(delta) > 2 ? top * 0.35 : top;
+          this.heading += clampAbs(delta, (run ? STEER_RUN : STEER_WALK) * dt);
+          this.springSpeed(want, dt);
+        } else this.beginStop(dt);
+        if (this.state === 'moving') {
+          // walking into a wall: slow the gait to what the body actually achieves
+          const v = this.character.velocity;
+          const actual = Math.hypot(v.x, v.z);
+          if (c.onGround && actual < this.speed - 0.3) this.speed = Math.max(actual + 0.3, 0);
+          this.setVelocity(this.speed, dt);
+          this.updateGait(dt);
+        }
+        break;
+      }
+      case 'air':
+        break;
     }
+    if (this.state !== 'air' && this.airTime > 0.25 && Math.abs(c.velocity.y) > 1) this.state = 'air';
+    if (this.state === 'air' && c.onGround) this.enterMoving(Math.hypot(c.velocity.x, c.velocity.z));
+    this.mixer.update(dt);
+  }
+
+  /** Called after physics: place the body and run post-pose effects. */
+  sync(dt: number): void {
     this.root.position.copyFrom(this.character.position);
     this.root.rotation.y = this.heading;
-
-    const v = this.character.velocity;
-    const hSpeed = Math.hypot(v.x, v.z);
-    this.gestureLeft = Math.max(0, this.gestureLeft - dt);
-    this.state = !this.character.onGround && Math.abs(v.y) > 1.5
-      ? 'air'
-      : this.gestureLeft > 0
-        ? 'gesture'
-        : hSpeed > (this.walkSpeed + this.runSpeed) / 2
-          ? 'run'
-          : hSpeed > 0.2
-            ? 'walk'
-            : 'idle';
-    this.blend(dt, hSpeed);
+    for (const f of this.postPose) f(dt);
   }
 
-  private blend(dt: number, hSpeed: number): void {
-    const goal: Record<string, number> = { idle: 0, walk: 0, run: 0, wave: 0 };
-    switch (this.state) {
-      case 'gesture':
-        goal['wave'] = 1;
-        break;
-      case 'run':
-        goal['run'] = 1;
-        break;
-      case 'walk':
-        goal['walk'] = 1;
-        break;
-      default:
-        goal['idle'] = 1; // ponytail: no jump clip in the set, airborne reuses idle
-    }
-    for (const [k, g] of Object.entries(this.anims)) {
-      const w = this.weights[k] ?? 0;
-      const target = goal[k] ?? 0;
-      const next = w + Math.sign(target - w) * Math.min(Math.abs(target - w), BLEND_RATE * dt);
-      this.weights[k] = next;
-      g.weight = next;
-    }
-    // match stride to ground speed so feet don't skate
-    if (this.anims['walk']) this.anims['walk'].speedRatio = clamp(hSpeed / this.walkSpeed, 0.6, 1.6);
-    if (this.anims['run']) this.anims['run'].speedRatio = clamp(hSpeed / this.runSpeed, 0.7, 1.4);
+  // ---- states ------------------------------------------------------------------
+
+  private enter(state: HumanState): void {
+    this.state = state;
+    if (state !== 'idle') this.idleTimer = 8 + Math.random() * 10;
   }
 
-  private setDir(direction: Vector3 | null, run: boolean): void {
-    this.running = run;
-    if (!direction || direction.lengthSquared() < 1e-6) {
-      this.dir = null;
+  private startTurn(delta: number): void {
+    const big = Math.abs(delta) > (135 * Math.PI) / 180;
+    const name: ClipName = delta > 0 ? (big ? 'turn_left_180' : 'turn_left_90') : big ? 'turn_right_180' : 'turn_right_90';
+    this.playRootClip(name, 'turning');
+  }
+
+  private startMoving(): void {
+    this.running = this.wish?.run ?? false;
+    this.playRootClip(this.running ? 'run_start' : 'walk_start', 'starting');
+  }
+
+  private playRootClip(name: ClipName, state: HumanState): void {
+    this.enter(state);
+    this.mixer.play(name, { loop: false, speed: state === 'turning' ? 1.25 : 1 });
+    this.mixer.blendTo({ [name]: 1 }, FADE);
+    this.rootClip = { clip: this.mixer.clip(name), h0: this.heading, last: { x: 0, z: 0, yaw: 0 }, fadeOut: FADE };
+  }
+
+  /** Moves the capsule by the clip's own root motion. Returns true when it's time to leave. */
+  private driveRootClip(dt: number): boolean {
+    const rc = this.rootClip;
+    if (!rc) return true;
+    const t = this.mixer.time(rc.clip.name);
+    const s = sampleRoot(rc.clip.root, t);
+    const dx = s.x - rc.last.x, dz = s.z - rc.last.z;
+    rc.last = s;
+    const sin = Math.sin(rc.h0), cos = Math.cos(rc.h0);
+    const wx = dx * cos + dz * sin;
+    const wz = -dx * sin + dz * cos;
+    const v = dt > 0 ? 1 / dt : 0;
+    this.character.desiredVelocity.set(wx * v, 0, wz * v);
+    // smoothed: per-frame root deltas are noisy
+    this.speed += (Math.hypot(wx, wz) * v - this.speed) * Math.min(1, dt * 10);
+    this.heading = rc.h0 + s.yaw;
+    return t >= rc.clip.root.duration - rc.fadeOut || !this.mixer.isPlaying(rc.clip.name);
+  }
+
+  private afterRootClip(): void {
+    const was = this.state;
+    this.rootClip = null;
+    if (was === 'starting') this.enterMoving(Math.min(this.speed, this.running ? this.runSpeed : this.walkSpeed), true);
+    else if (this.wish && was === 'turning') this.startMoving();
+    else this.enterIdle();
+  }
+
+  private enterIdle(): void {
+    this.enter('idle');
+    this.speed = 0;
+    this.speedVel = 0;
+    this.mixer.play('idle', { time: Math.random() * 3 });
+    this.idleClip = 'idle';
+    this.mixer.blendTo({ idle: 1 }, FADE);
+    if (this.target && !this.wish) this.arrive();
+  }
+
+  private enterMoving(speed: number, fromStart = false): void {
+    this.enter('moving');
+    this.rootClip = null;
+    this.stopPending = null;
+    this.speed = speed;
+    // start clips end with the left foot forward: continue the gait from that pose
+    if (fromStart) this.gaitPhase = this.mixer.clip(this.running ? 'run' : 'walk').root.leftForwardPhase;
+    this.updateGait(0);
+    const t = this.gaitWeights();
+    this.mixer.blendTo({ walk: t.walk, run: t.run }, FADE);
+  }
+
+  /** Stops on the matching foot: wait (briefly) for the gait to reach the stop clip's first pose. */
+  private beginStop(dt: number): void {
+    const run = this.speed > (this.walkSpeed + this.runSpeed) / 2;
+    const name: ClipName = run ? 'run_stop' : 'walk_stop';
+    const gait = this.mixer.clip(run ? 'run' : 'walk').root;
+    const stop = this.mixer.clip(name).root;
+    const entry = gait.leftForwardPhase - (stop.leftForwardPhase * stop.duration) / gait.duration;
+    if (this.stopPending !== name) {
+      this.stopPending = name;
+      this.stopWait = 0;
+    }
+    this.stopWait += dt;
+    const off = Math.abs(angleDiff(this.gaitPhase * 2 * Math.PI, entry * 2 * Math.PI)) / (2 * Math.PI);
+    if (off < 0.06 || this.stopWait > 0.45) {
+      const late = this.stopWait > 0.45 && off >= 0.06;
+      this.playRootClip(name, 'stopping');
+      if (late) {
+        // mismatched foot: skip into the clip's settle phase so it doesn't stride on
+        this.mixer.play(name, { loop: false, time: stop.duration * 0.45 });
+        this.rootClip!.last = sampleRoot(stop, stop.duration * 0.45);
+      }
+      this.stopPending = null;
+    } else {
+      this.springSpeed(this.speed * 0.9, dt);
+    }
+  }
+
+  private idleVariety(dt: number): void {
+    this.idleTimer -= dt;
+    if (this.idleTimer > 0) {
+      if (this.idleClip !== 'idle' && !this.mixer.isPlaying(this.idleClip)) {
+        this.idleClip = 'idle';
+        this.mixer.play('idle');
+        this.mixer.blendTo({ idle: 1 }, 0.6);
+      }
       return;
     }
-    this.faceTarget = null;
-    this.dir = new Vector3(direction.x, 0, direction.z).normalize();
+    const options: ClipName[] = ['idle_b', 'idle_c', 'look_around'];
+    this.idleClip = options[Math.floor(Math.random() * options.length)]!;
+    this.mixer.play(this.idleClip, { loop: false });
+    this.mixer.blendTo({ [this.idleClip]: 1 }, 0.6);
+    this.idleTimer = this.mixer.clip(this.idleClip).root.duration + 8 + Math.random() * 12;
+  }
+
+  // ---- motion helpers ----------------------------------------------------------------
+
+  private springSpeed(target: number, dt: number): void {
+    // critically damped spring: no overshoot, eases in and out like a person speeding up
+    const k = SPEED_RESPONSE;
+    const a = k * k * (target - this.speed) - 2 * k * this.speedVel;
+    this.speedVel += a * dt;
+    this.speed = Math.max(0, this.speed + this.speedVel * dt);
+  }
+
+  private setVelocity(speed: number, _dt: number): void {
+    this.character.desiredVelocity.set(Math.sin(this.heading) * speed, 0, Math.cos(this.heading) * speed);
+  }
+
+  private gaitWeights(): { walk: number; run: number } {
+    const t = clamp((this.speed - this.walkSpeed) / (this.runSpeed - this.walkSpeed), 0, 1);
+    return { walk: 1 - t, run: t };
+  }
+
+  /**
+   * Walk and run share one gait phase, advanced by distance over the blended stride length,
+   * so the planted foot stays planted at any speed and the two clips stay in step.
+   */
+  private updateGait(dt: number): void {
+    const walk = this.mixer.clip('walk').root;
+    const run = this.mixer.clip('run').root;
+    const { run: t } = this.gaitWeights();
+    const stride = walk.speed * walk.duration * (1 - t) + run.speed * run.duration * t;
+    this.gaitPhase = (this.gaitPhase + (this.speed * dt) / stride) % 1;
+    this.mixer.setPhase('walk', this.gaitPhase);
+    this.mixer.setPhase('run', this.gaitPhase - walk.leftForwardPhase + run.leftForwardPhase);
+    if (this.state === 'moving') this.mixer.setTargets({ walk: 1 - t, run: t });
+  }
+
+  private followTarget(): void {
+    const tg = this.target;
+    if (!tg) return;
+    const to = tg.point.subtract(this.position);
+    to.y = 0;
+    const dist = to.length();
+    const stopClip = this.mixer.clip(this.speed > (this.walkSpeed + this.runSpeed) / 2 ? 'run_stop' : 'walk_stop').root;
+    const stopDist = stopClip.speed * stopClip.duration;
+    if (tg.braking && this.state === 'idle') {
+      // the stop clip decides where they come to rest; only re-approach if that's well off
+      if (dist < 1.0) return this.arrive();
+      tg.braking = false;
+    }
+    if (dist < 0.3 || (this.state === 'moving' && dist < stopDist * 0.9)) {
+      this.wish = null;
+      tg.braking = true;
+      if (this.state === 'idle') this.arrive();
+    } else if (!tg.braking) this.setWish(to, tg.run);
+  }
+
+  private arrive(): void {
+    const t = this.target;
+    this.target = null;
+    t?.resolve(true);
+  }
+
+  private setWish(direction: Vector3 | null, run: boolean): void {
+    if (!direction || direction.lengthSquared() < 1e-6) {
+      this.wish = null;
+      return;
+    }
+    this.faceHeading = null;
+    this.wish = { dir: new Vector3(direction.x, 0, direction.z).normalize(), run };
   }
 
   private cancelTarget(): void {
@@ -280,11 +453,20 @@ export class Human implements HumanControl {
   dispose(): void {
     this.cancelTarget();
     this.character.dispose();
-    Object.values(this.anims).forEach((g) => g.dispose());
+    this.mixer.dispose();
     this.root.dispose();
   }
 }
 
 function clamp(v: number, lo: number, hi: number): number {
   return Math.min(hi, Math.max(lo, v));
+}
+
+function clampAbs(v: number, max: number): number {
+  return Math.max(-max, Math.min(max, v));
+}
+
+/** Shortest signed angle from b to a. */
+export function angleDiff(a: number, b: number): number {
+  return Math.atan2(Math.sin(a - b), Math.cos(a - b));
 }

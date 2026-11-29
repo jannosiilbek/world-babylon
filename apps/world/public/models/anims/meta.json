@@ -1,0 +1,53 @@
+{
+ "idle": {
+  "leftForwardPhase": 0.9085714285714286
+ },
+ "idle_b": {
+  "leftForwardPhase": 0.493
+ },
+ "idle_c": {
+  "leftForwardPhase": 0.5115830115830116
+ },
+ "look_around": {
+  "leftForwardPhase": 0.14388489208633093
+ },
+ "walk": {
+  "leftForwardPhase": 0.6666666666666666
+ },
+ "run": {
+  "leftForwardPhase": 0.7272727272727273
+ },
+ "walk_start": {
+  "leftForwardPhase": 1.0
+ },
+ "walk_stop": {
+  "leftForwardPhase": 0.11666666666666667
+ },
+ "run_start": {
+  "leftForwardPhase": 1.0
+ },
+ "run_stop": {
+  "leftForwardPhase": 0.15789473684210525
+ },
+ "walk_to_run": {
+  "leftForwardPhase": 0.21428571428571427
+ },
+ "run_to_walk": {
+  "leftForwardPhase": 0.20833333333333334
+ },
+ "turn_left_90": {
+  "leftForwardPhase": 0.18571428571428572
+ },
+ "turn_right_90": {
+  "leftForwardPhase": 0.7230769230769231
+ },
+ "turn_left_180": {
+  "leftForwardPhase": 1.0
+ },
+ "turn_right_180": {
+  "leftForwardPhase": 0.7464788732394366
+ },
+ "wave": {
+  "leftForwardPhase": 0.5176470588235295
+ }
+}

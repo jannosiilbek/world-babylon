@@ -127,11 +127,32 @@ async function main(): Promise<void> {
     if (e.code === 'Escape') select(null);
   });
 
+  // social gaze: people glance at whoever is nearby and in front of them
+  let gazeTimer = 0;
+  const updateGaze = () => {
+    for (const h of humans) {
+      let best: Human | null = null;
+      let bestD = 6;
+      for (const o of humans) {
+        if (o === h) continue;
+        const d = Vector3.Distance(h.position, o.position);
+        const yaw = Math.atan2(o.position.x - h.position.x, o.position.z - h.position.z) - h.heading;
+        if (d < bestD && Math.cos(yaw) > -0.2) [best, bestD] = [o, d];
+      }
+      h.lookAt(best ? best.position.add(new Vector3(0, 1.62, 0)) : null);
+    }
+  };
+
   scene.onBeforeRenderObservable.add(() => {
     const dt = Math.min(engine.getDeltaTime() / 1000, 0.1);
+    if ((gazeTimer -= dt) <= 0) {
+      gazeTimer = 0.4;
+      updateGaze();
+    }
     for (const c of controllers.values()) c.update(dt);
-    physics.step(dt);
     for (const h of humans) h.update(dt);
+    physics.step(dt);
+    for (const h of humans) h.sync(dt);
     if (selected) {
       const t = selected.position;
       camera.target.x += (t.x - camera.target.x) * Math.min(1, dt * 6);
@@ -142,7 +163,7 @@ async function main(): Promise<void> {
 
   // Public control API: drive any human from devtools, tests or an AI agent.
   const api: Record<string, HumanControl> = Object.fromEntries(humans.map((h) => [h.name, h]));
-  Object.assign(window, { world: { humans: api, select: (name: string | null) => select(name ? (humans.find((h) => h.name === name) ?? null) : null), scene } });
+  Object.assign(window, { world: { humans: api, select: (name: string | null) => select(name ? (humans.find((h) => h.name === name) ?? null) : null), scene, physics } });
 
   select(null);
   hud.classList.add('ready');
